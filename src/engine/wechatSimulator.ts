@@ -178,6 +178,71 @@ export function applyBoxMosaic(
 }
 
 /**
+ * Apply WeChat-native point/2x2 tap mosaic pixelation inside a rectangle, aligned to (originX, originY).
+ * Matches real WeChat GPU pixelation shaders where each B x B tile copies the color sampled at its center
+ * rather than averaging the whole B x B block (producing solid black blocks next to solid green blocks).
+ */
+export function applyPointMosaic(
+  imageData: ImageData,
+  rect: { x: number; y: number; w: number; h: number },
+  blockSize: number,
+  originX = 0,
+  originY = 0,
+  tapU = 0.5,
+  tapV = 0.5,
+): void {
+  const { data, width, height } = imageData
+  const B = Math.max(2, Math.round(blockSize))
+
+  const xStart = Math.max(0, Math.floor(rect.x))
+  const yStart = Math.max(0, Math.floor(rect.y))
+  const xEnd = Math.min(width, Math.ceil(rect.x + rect.w))
+  const yEnd = Math.min(height, Math.ceil(rect.y + rect.h))
+
+  const firstBx = Math.floor((xStart - originX) / B) * B + originX
+  const firstBy = Math.floor((yStart - originY) / B) * B + originY
+
+  // Snapshot original pixels inside ROI so reads never see already-overwritten blocks
+  const orig = new Uint8ClampedArray(data)
+
+  for (let by = firstBy; by < yEnd; by += B) {
+    const py0 = Math.max(yStart, by)
+    const py1 = Math.min(yEnd, by + B)
+    if (py1 <= py0) continue
+
+    for (let bx = firstBx; bx < xEnd; bx += B) {
+      const px0 = Math.max(xStart, bx)
+      const px1 = Math.min(xEnd, bx + B)
+      if (px1 <= px0) continue
+
+      const sx = Math.min(width - 2, Math.max(0, Math.floor(bx + tapU * B)))
+      const sy = Math.min(height - 2, Math.max(0, Math.floor(by + tapV * B)))
+
+      // 2x2 bilinear sample around (sx, sy)
+      const i00 = (sy * width + sx) * 4
+      const i10 = (sy * width + sx + 1) * 4
+      const i01 = ((sy + 1) * width + sx) * 4
+      const i11 = ((sy + 1) * width + sx + 1) * 4
+
+      const rAvg = Math.round((orig[i00] + orig[i10] + orig[i01] + orig[i11]) * 0.25)
+      const gAvg = Math.round((orig[i00 + 1] + orig[i10 + 1] + orig[i01 + 1] + orig[i11 + 1]) * 0.25)
+      const bAvg = Math.round((orig[i00 + 2] + orig[i10 + 2] + orig[i01 + 2] + orig[i11 + 2]) * 0.25)
+
+      for (let y = py0; y < py1; y++) {
+        const row = y * width * 4
+        for (let x = px0; x < px1; x++) {
+          const i = row + x * 4
+          data[i] = rAvg
+          data[i + 1] = gAvg
+          data[i + 2] = bAvg
+          data[i + 3] = 255
+        }
+      }
+    }
+  }
+}
+
+/**
  * Generate a realistic WeChat chat screenshot with one unmasked context bubble
  * and one mosaicked secret bubble, optionally round-tripped through JPEG compression.
  */
@@ -188,6 +253,7 @@ export async function generateWeChatSample(options: {
   theme: Exclude<BubbleTheme, 'auto'>
   blockSize: number
   fontSize: number
+  samplingMode?: 'point' | 'box'
   fontFamily?: string
   fontWeight?: number
   gridOriginX?: number
@@ -335,9 +401,10 @@ export async function generateWeChatSample(options: {
   }
 
   let imgData = ctx.getImageData(0, 0, canvasW, canvasH)
-  applyBoxMosaic(imgData, roi, B, originX, originY)
+  const applyMosaic = options.samplingMode === 'point' ? applyPointMosaic : applyBoxMosaic
+  applyMosaic(imgData, roi, B, originX, originY)
   if (extraRoi) {
-    applyBoxMosaic(imgData, extraRoi, B, originX, originY)
+    applyMosaic(imgData, extraRoi, B, originX, originY)
   }
   ctx.putImageData(imgData, 0, 0)
 

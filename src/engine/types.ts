@@ -7,6 +7,8 @@ export type BubbleTheme =
   | 'wechat-dark-gray'
   | 'wechat-dark-green'
 
+export type MosaicSamplingMode = 'auto' | 'point' | 'box'
+
 export type SolverMode =
   | 'template'
   | 'digits'
@@ -21,6 +23,7 @@ export interface Rect {
 }
 
 export interface GridInfo {
+  /** Block size in pixels (may be fractional, e.g. 10.42px after screenshot scaling) */
   blockSize: number
   /** Grid line x offset within ROI (0 <= offsetX < blockSize) */
   offsetX: number
@@ -28,6 +31,13 @@ export interface GridInfo {
   offsetY: number
   /** Confidence of detected periodicity in [0, 1] */
   confidence: number
+  /** Detected or overridden mosaic sampling operator ('point' = WeChat native point/2x2 tap, 'box' = area mean) */
+  samplingMode: 'point' | 'box'
+  /** Normalized tap position inside each block for 'point' mode (default 0.5, 0.5) */
+  sampleTapU: number
+  sampleTapV: number
+  /** 95th percentile of active block ink density (used to classify point vs box) */
+  activeInkP95: number
   /** Number of full block columns inside ROI */
   cols: number
   /** Number of full block rows inside ROI */

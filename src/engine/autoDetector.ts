@@ -3,7 +3,7 @@ import {
   cropImageData,
   estimateTextLayout,
 } from './imageAnalysis'
-import type { BubbleTheme, GridInfo, Rect } from './types'
+import type { BubbleTheme, GridInfo, MosaicSamplingMode, Rect } from './types'
 
 export interface DetectedMosaicRegion {
   id: string
@@ -407,27 +407,221 @@ function expandBoxInsideBubble(
 }
 
 /**
- * Split a tall mosaic ROI into individual single-line ROIs if it contains multiple lines of text.
+ * Detect WeChat green bubbles (light #95EC69 or dark #3EB575) directly via color-region segmentation.
+ * Handles multi-bubble and full-screen screenshots even when 100% of text is mosaicked
+ * and block size B is fractional (after image scaling).
  */
-function splitMultiLineRoi(
-  roi: Rect,
-  gridInfo: GridInfo,
-): Rect[] {
+function detectWeChatGreenBubbles(imageData: ImageData): Rect[] {
+  const { data, width, height } = imageData
+  const cell = 4
+  const gw = Math.ceil(width / cell)
+  const gh = Math.ceil(height / cell)
+  const greenGrid = new Uint8Array(gw * gh)
+
+  for (let gy = 0; gy < gh; gy++) {
+    const py = Math.min(height - 1, gy * cell + 2)
+    for (let gx = 0; gx < gw; gx++) {
+      const px = Math.min(width - 1, gx * cell + 2)
+      const i = (py * width + px) * 4
+      const r = data[i]
+      const g = data[i + 1]
+      const b = data[i + 2]
+      // Light WeChat green (~149,236,105 or JPEG-shifted ~160,235,165) or dark-mode green (~62,181,117)
+      const isLightGreen = g > 175 && g - r >= 22 && g - b >= 14
+      const isDarkGreen = g > 130 && g < 205 && g - r >= 45 && g - b >= 20
+      if (isLightGreen || isDarkGreen) {
+        greenGrid[gy * gw + gx] = 1
+      }
+    }
+  }
+
+  // Morphologically close small holes (dark mosaic blocks sitting inside a green bubble!)
+  // Dilate by 4 cells (16px) then erode by 3 cells (12px)
+  const dil = new Uint8Array(gw * gh)
+  const closed = new Uint8Array(gw * gh)
+  const rad = 3
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      let found = 0
+      for (let dy = -rad; dy <= rad && !found; dy++) {
+        const ny = y + dy
+        if (ny < 0 || ny >= gh) continue
+        const row = ny * gw
+        for (let dx = -rad; dx <= rad; dx++) {
+          const nx = x + dx
+          if (nx >= 0 && nx < gw && greenGrid[row + nx]) {
+            found = 1
+            break
+          }
+        }
+      }
+      dil[y * gw + x] = found
+    }
+  }
+
+  const erodeRad = 2
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      let all = 1
+      for (let dy = -erodeRad; dy <= erodeRad && all; dy++) {
+        const ny = y + dy
+        if (ny < 0 || ny >= gh) {
+          all = 0
+          break
+        }
+        const row = ny * gw
+        for (let dx = -erodeRad; dx <= erodeRad; dx++) {
+          const nx = x + dx
+          if (nx < 0 || nx >= gw || !dil[row + nx]) {
+            all = 0
+            break
+          }
+        }
+      }
+      closed[y * gw + x] = all
+    }
+  }
+
+  // Connected components on closed green mask
+  const visited = new Uint8Array(gw * gh)
+  const queue = new Int32Array(gw * gh)
+  const bubbles: Rect[] = []
+
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      const start = y * gw + x
+      if (!closed[start] || visited[start]) continue
+
+      let head = 0
+      let tail = 0
+      queue[tail++] = start
+      visited[start] = 1
+      let minX = x
+      let maxX = x
+      let minY = y
+      let maxY = y
+      let greenHits = 0
+
+      while (head < tail) {
+        const cur = queue[head++]
+        const cx = cur % gw
+        const cy = (cur - cx) / gw
+        if (greenGrid[cur]) greenHits++
+        if (cx < minX) minX = cx
+        if (cx > maxX) maxX = cx
+        if (cy < minY) minY = cy
+        if (cy > maxY) maxY = cy
+
+        if (cx > 0 && closed[cur - 1] && !visited[cur - 1]) {
+          visited[cur - 1] = 1
+          queue[tail++] = cur - 1
+        }
+        if (cx + 1 < gw && closed[cur + 1] && !visited[cur + 1]) {
+          visited[cur + 1] = 1
+          queue[tail++] = cur + 1
+        }
+        if (cy > 0 && closed[cur - gw] && !visited[cur - gw]) {
+          visited[cur - gw] = 1
+          queue[tail++] = cur - gw
+        }
+        if (cy + 1 < gh && closed[cur + gw] && !visited[cur + gw]) {
+          visited[cur + gw] = 1
+          queue[tail++] = cur + gw
+        }
+      }
+
+      const bx = minX * cell
+      const by = minY * cell
+      const bw = (maxX - minX + 1) * cell
+      const bh = (maxY - minY + 1) * cell
+      // Filter out tiny green avatars (square ~40-52px) or tiny UI icons
+      const isLikelyAvatar = Math.abs(bw - bh) <= 10 && bw <= 56 && bh <= 56
+      if (!isLikelyAvatar && bw >= 52 && bh >= 28 && greenHits >= 12) {
+        // Inset slightly by 3px so rounded corners don't contaminate border color sampling
+        const inset = 3
+        bubbles.push({
+          x: Math.min(width - 1, bx + inset),
+          y: Math.min(height - 1, by + inset),
+          w: Math.max(16, Math.min(width - bx - inset, bw - inset * 2)),
+          h: Math.max(16, Math.min(height - by - inset, bh - inset * 2)),
+        })
+      }
+    }
+  }
+
+  return bubbles
+}
+
+/**
+ * Measure crisp high-frequency stroke ratio inside a box to distinguish real mosaicked bubbles
+ * from unmasked clear-text bubbles (e.g. in side-by-side comparison screenshots).
+ */
+function measureCrispTextRatio(imageData: ImageData, box: Rect): number {
+  const { data, width } = imageData
+  const x0 = Math.max(1, Math.round(box.x) + 4)
+  const x1 = Math.min(width - 2, Math.round(box.x + box.w) - 4)
+  const y0 = Math.max(1, Math.round(box.y) + 4)
+  const y1 = Math.min(imageData.height - 2, Math.round(box.y + box.h) - 4)
+  if (x1 <= x0 + 4 || y1 <= y0 + 4) return 0
+
+  let edgePixels = 0
+  let doubleEdges = 0
+  for (let y = y0; y < y1; y += 2) {
+    for (let x = x0; x < x1; x++) {
+      const dL = rgbL1(data, (y * width + x) * 4, (y * width + x - 1) * 4)
+      if (dL > 60) {
+        edgePixels++
+        const dR = rgbL1(data, (y * width + x + 1) * 4, (y * width + x) * 4)
+        const dR2 = rgbL1(data, (y * width + x + 2) * 4, (y * width + x + 1) * 4)
+        // Clear text has rapid back-to-back transitions within 1-2px; mosaic blocks are flat for B >= 4px
+        if (dR > 50 || dR2 > 50) {
+          doubleEdges++
+        }
+      }
+    }
+  }
+
+  return edgePixels > 12 ? doubleEdges / edgePixels : 0
+}
+
+function boxIoU(a: Rect, b: Rect): number {
+  const x0 = Math.max(a.x, b.x)
+  const y0 = Math.max(a.y, b.y)
+  const x1 = Math.min(a.x + a.w, b.x + b.w)
+  const y1 = Math.min(a.y + a.h, b.y + b.h)
+  const inter = Math.max(0, x1 - x0) * Math.max(0, y1 - y0)
+  if (inter <= 0) return 0
+  const union = a.w * a.h + b.w * b.h - inter
+  return inter / Math.max(1, union)
+}
+
+/**
+ * Split a tall mosaic ROI into individual single-line ROIs if it contains multiple lines of text.
+ * Uses mean row ink valleys (robust even when inter-line gap < blockSize B).
+ */
+function splitMultiLineRoi(roi: Rect, gridInfo: GridInfo): Rect[] {
   const { rows, cols, inkGrid, blockSize: B, offsetY } = gridInfo
   // Only split if ROI is tall enough to potentially hold >= 2 lines
-  if (rows * B < 64) return [roi]
+  if (rows * B < Math.max(60, B * 5.2)) return [roi]
 
+  const rowMean = new Float32Array(rows)
   const rowMax = new Float32Array(rows)
+  const activeMeans: number[] = []
   for (let r = 0; r < rows; r++) {
+    let sum = 0
     let m = 0
     for (let c = 0; c < cols; c++) {
       const v = inkGrid[r * cols + c]
+      sum += v
       if (v > m) m = v
     }
+    const mean = sum / Math.max(1, cols)
+    rowMean[r] = mean
     rowMax[r] = m
+    if (mean > 0.02) activeMeans.push(mean)
   }
 
-  // Find active row bands separated by empty valleys
+  // First try clean empty-valley split (works cleanly when inter-line gap >= B)
   const bands: Array<{ r0: number; r1: number }> = []
   let inBand = false
   let startR = 0
@@ -444,21 +638,62 @@ function splitMultiLineRoi(
   }
   if (inBand) bands.push({ r0: startR, r1: rows - 1 })
 
-  if (bands.length <= 1) return [roi]
+  const pad = Math.max(5, Math.round(B * 0.7))
 
-  const pad = Math.max(6, Math.round(B * 0.9))
-  return bands
-    .filter((b) => (b.r1 - b.r0 + 1) * B >= Math.max(14, B * 1.5))
-    .map((b) => {
-      const y0 = Math.max(roi.y, roi.y + offsetY + b.r0 * B - pad)
-      const y1 = Math.min(roi.y + roi.h, roi.y + offsetY + (b.r1 + 1) * B + pad)
-      return {
-        x: roi.x,
-        y: Math.round(y0),
-        w: roi.w,
-        h: Math.max(B * 2, Math.round(y1 - y0)),
+  if (bands.length >= 2) {
+    const valid = bands.filter((b) => (b.r1 - b.r0 + 1) * B >= Math.max(14, B * 1.4))
+    if (valid.length >= 2) {
+      return valid.map((b) => {
+        const y0 = Math.max(roi.y, roi.y + offsetY + b.r0 * B - pad)
+        const y1 = Math.min(roi.y + roi.h, roi.y + offsetY + (b.r1 + 1) * B + pad)
+        return {
+          x: roi.x,
+          y: Math.round(y0),
+          w: roi.w,
+          h: Math.max(Math.round(B * 2), Math.round(y1 - y0)),
+        }
+      })
+    }
+  }
+
+  // Secondary splitter for dense multi-line bubbles where inter-line gap < B:
+  // look for local minima in rowMean below 45% of median active density
+  if (activeMeans.length >= 5) {
+    activeMeans.sort((a, b) => a - b)
+    const med = activeMeans[Math.floor(activeMeans.length * 0.5)]
+    const cuts: number[] = []
+    for (let r = 2; r < rows - 2; r++) {
+      if (
+        rowMean[r] < med * 0.45 &&
+        rowMean[r] <= rowMean[r - 1] &&
+        rowMean[r] <= rowMean[r + 1]
+      ) {
+        if (cuts.length === 0 || r - cuts[cuts.length - 1] >= 2) {
+          cuts.push(r)
+        }
       }
-    })
+    }
+    if (cuts.length >= 1) {
+      const segs: Rect[] = []
+      let prevR = 0
+      for (const cutR of [...cuts, rows]) {
+        if (cutR - prevR >= 2) {
+          const y0 = Math.max(roi.y, roi.y + offsetY + prevR * B - Math.round(B * 0.35))
+          const y1 = Math.min(roi.y + roi.h, roi.y + offsetY + cutR * B + Math.round(B * 0.35))
+          segs.push({
+            x: roi.x,
+            y: Math.round(y0),
+            w: roi.w,
+            h: Math.max(Math.round(B * 2), Math.round(y1 - y0)),
+          })
+        }
+        prevR = cutR
+      }
+      if (segs.length >= 2) return segs
+    }
+  }
+
+  return [roi]
 }
 
 /**
@@ -552,23 +787,36 @@ export function detectClearTextFontSize(
 }
 
 /**
- * Full zero-selection automatic detection pipeline:
- * 1. Scans entire screenshot for flat-tiled mosaic regions (detects dominant B).
- * 2. Extracts connected components, expands inside bubbles, splits multi-line regions.
- * 3. Validates each region with exact periodicity detection (filters out avatars/UI chrome).
- * 4. Auto-calibrates fontSize from unmasked clear text elsewhere in the screenshot.
+ * Full zero-selection automatic detection pipeline (Dual-Path):
+ * 1. Path A (Bubble-First): segments WeChat green bubbles directly and verifies mosaic periodicity
+ *    (filtering out unmasked clear-text bubbles!). Works even under fractional scaling & zero clear text.
+ * 2. Path B (Flat-Run): scans entire image for square flat mosaic tiles (catches white/dark bubbles & crops).
+ * 3. Deduplicates, splits multi-line bubbles, and auto-calibrates fontSize from unmasked clear text.
  */
 export function autoDetectMosaics(
   imageData: ImageData,
   theme: BubbleTheme = 'auto',
+  samplingModePref: MosaicSamplingMode = 'auto',
 ): AutoDetectionReport {
   const t0 = performance.now()
   const { data, width, height } = imageData
 
-  // Step 1: Detect flat runs & dominant mosaic block size
-  let { runW, runH, dominantB } = computeFlatRunLengths(data, width, height)
+  // Path A: WeChat Green Bubble-First detection
+  const greenBubbles = detectWeChatGreenBubbles(imageData)
+  const bubbleCandidates: Array<{ box: Rect; grid: GridInfo }> = []
+  for (const bBox of greenBubbles) {
+    const crispRatio = measureCrispTextRatio(imageData, bBox)
+    // Skip clearly unmasked sharp-text green bubbles (like side-by-side comparison originals!)
+    if (crispRatio > 0.42) continue
+    const cropped = cropImageData(imageData, bBox)
+    const g = analyzeMosaicRoi(cropped, theme, undefined, samplingModePref)
+    if (g.confidence >= 0.34 && g.blockSize >= 4 && !g.unrecoverableWarning) {
+      bubbleCandidates.push({ box: bBox, grid: g })
+    }
+  }
 
-  // Fallback for heavily compressed JPEG screenshots where flatTol=20 is slightly tight
+  // Path B: General flat-run mosaic detection (handles white/dark-gray bubbles and tight crops)
+  let { runW, runH, dominantB } = computeFlatRunLengths(data, width, height)
   if (dominantB === null) {
     const retry = computeFlatRunLengths(data, width, height, 34, 28)
     runW = retry.runW
@@ -576,19 +824,22 @@ export function autoDetectMosaics(
     dominantB = retry.dominantB
   }
 
-  const candidateBoxes: Rect[] = []
+  const candidateBoxes: Rect[] = bubbleCandidates.map((bc) => bc.box)
   if (dominantB !== null) {
     const rawBoxes = extractCandidateBoxes(runW, runH, width, height, dominantB)
     for (const raw of rawBoxes) {
       const expanded = expandBoxInsideBubble(imageData, raw, dominantB)
-      candidateBoxes.push(expanded)
+      const overlapsBubble = candidateBoxes.some((cb) => boxIoU(cb, expanded) > 0.25)
+      if (!overlapsBubble) {
+        candidateBoxes.push(expanded)
+      }
     }
   }
 
   // Fallback if the user uploaded a tightly cropped image that is ITSELF a mosaic
   if (candidateBoxes.length === 0) {
-    const wholeGrid = analyzeMosaicRoi(imageData, theme)
-    if (wholeGrid.confidence >= 0.45 && !wholeGrid.unrecoverableWarning) {
+    const wholeGrid = analyzeMosaicRoi(imageData, theme, undefined, samplingModePref)
+    if (wholeGrid.confidence >= 0.4 && !wholeGrid.unrecoverableWarning) {
       dominantB = wholeGrid.blockSize
       candidateBoxes.push({ x: 0, y: 0, w: width, h: height })
     }
@@ -597,42 +848,59 @@ export function autoDetectMosaics(
   // Validate periodicity & split multi-line boxes
   const verifiedRois: Array<{ roi: Rect; gridInfo: GridInfo }> = []
   for (const box of candidateBoxes) {
+    const crispRatio = measureCrispTextRatio(imageData, box)
+    if (crispRatio > 0.48 && candidateBoxes.length > 1) continue
+
     const cropped = cropImageData(imageData, box)
-    const initialGrid = analyzeMosaicRoi(cropped, theme)
-    // Reject non-mosaic UI chrome / avatars unless periodicity confidence is genuinely mosaic-like
-    if (initialGrid.confidence < 0.42 && candidateBoxes.length > 1) {
+    const initialGrid = analyzeMosaicRoi(cropped, theme, undefined, samplingModePref)
+    if (initialGrid.confidence < 0.34 && candidateBoxes.length > 1) {
       continue
     }
 
     const lineBoxes = splitMultiLineRoi(box, initialGrid)
     for (const lb of lineBoxes) {
       const lCrop = cropImageData(imageData, lb)
-      const lGrid = analyzeMosaicRoi(lCrop, theme)
-      if (lGrid.confidence < 0.35 && candidateBoxes.length > 1) continue
+      const lGrid = analyzeMosaicRoi(lCrop, theme, undefined, samplingModePref)
+      if (lGrid.confidence < 0.3 && candidateBoxes.length > 1) continue
       verifiedRois.push({ roi: lb, gridInfo: lGrid })
     }
   }
 
+  // Compute dominant blockSize from verified regions (more accurate when fractional!)
+  if (verifiedRois.length > 0) {
+    const bs = verifiedRois.map((v) => v.gridInfo.blockSize).sort((a, b) => a - b)
+    dominantB = bs[Math.floor(bs.length / 2)]
+  }
+
+  // Filter out tiny non-bubble speckles (< 48px wide) whose B disagrees with the dominant mosaic grid
+  const cleanedRois =
+    verifiedRois.length > 1 && dominantB !== null
+      ? verifiedRois.filter(
+          (v) =>
+            v.roi.w >= 48 ||
+            Math.abs(v.gridInfo.blockSize - dominantB!) <= 1.5,
+        )
+      : verifiedRois
+
   // Sort detected regions naturally top-to-bottom, left-to-right
-  verifiedRois.sort((a, b) =>
+  cleanedRois.sort((a, b) =>
     Math.abs(a.roi.y - b.roi.y) > 16 ? a.roi.y - b.roi.y : a.roi.x - b.roi.x,
   )
 
-  // Step 4: Auto-calibrate font size from unmasked clear text elsewhere in the image
+  // Auto-calibrate font size from unmasked clear text elsewhere in the image
   const { fontSize: clearFontSize, linesSampled } = detectClearTextFontSize(
     imageData,
-    verifiedRois.map((v) => v.roi),
+    cleanedRois.map((v) => v.roi),
   )
 
-  const regions: DetectedMosaicRegion[] = verifiedRois.map((item, idx) => {
+  const regions: DetectedMosaicRegion[] = cleanedRois.map((item, idx) => {
     const est = estimateTextLayout(item.gridInfo)
     const usedFontSize = clearFontSize ?? est.fontSize
-    // Re-refine baselineY slightly when clearFontSize is available
     const baselineY = clearFontSize
       ? Math.round(
           item.gridInfo.inkBounds.y +
             item.gridInfo.inkBounds.h -
-            item.gridInfo.blockSize * 0.35 -
+            item.gridInfo.blockSize * 0.45 -
             clearFontSize * 0.08,
         )
       : est.baselineY

@@ -1,4 +1,4 @@
-import type { BubbleTheme, GridInfo, RGB, Rect } from './types'
+import type { BubbleTheme, GridInfo, MosaicSamplingMode, RGB, Rect } from './types'
 
 export const THEME_COLORS: Record<Exclude<BubbleTheme, 'auto'>, { bg: RGB; fg: RGB }> = {
   'wechat-green': { bg: [149, 236, 105], fg: [24, 24, 24] },
@@ -136,50 +136,65 @@ export function extractInkDensity(
 }
 
 /**
- * Score a 1D edge energy array for periodicity B and phase offset using the
- * margin-invariant excess captured energy ratio: (E_on / E_total) - (1 / B).
+ * Score a 1D edge energy array for a (possibly fractional!) periodicity B and phase offset.
+ * Uses margin-invariant excess captured energy ratio: (E_on / E_total) - (effectiveWidth / B).
  *
- * Why this peaks strictly at the true fundamental period B:
- * - True B captures ~100% of edge energy -> score ≈ 1 - 1/B.
- * - Sub-harmonic B/2 also captures ~100%, but pays higher baseline 2/B -> strictly lower.
- * - Harmonic 2B drops ~50% of true grid lines into off-grid -> score ≈ 0.5 - 1/(2B) << 1 - 1/B.
- * - Empty padding margins contribute 0 to both numerator and denominator (zero margin bias).
+ * Supports both exact sharp integer grids (radius=0) and resized/JPEG-blurred fractional grids
+ * where a sharp block boundary spreads across 1-2 adjacent pixels.
  */
-function scoreAxisPeriod(
+function scoreFractionalAxisPeriod(
   edge: Float64Array,
   len: number,
   B: number,
+  blurRadius = 0,
 ): { bestOffset: number; score: number; capturedRatio: number } {
   let totalEnergy = 0
-  const phaseSums = new Float64Array(B)
-
-  for (let i = 1; i < len; i++) {
-    const e = edge[i]
-    totalEnergy += e
-    phaseSums[i % B] += e
-  }
-
+  for (let i = 1; i < len; i++) totalEnergy += edge[i]
   if (totalEnergy <= 1e-9) {
     return { bestOffset: 0, score: 0, capturedRatio: 0 }
   }
 
+  // Integer fast path when B is an exact integer and blurRadius === 0
+  const isInt = Math.abs(B - Math.round(B)) < 1e-4
+  const stepOff = isInt && blurRadius === 0 ? 1 : 0.5
+  const nOff = Math.max(2, Math.ceil(B / stepOff))
+  const baselineFrac = Math.min(0.95, (1 + blurRadius * 1.4) / B)
+
   let bestOffset = 0
   let bestCaptured = 0
-  for (let o = 0; o < B; o++) {
-    const ratio = phaseSums[o] / totalEnergy
+
+  for (let oi = 0; oi < nOff; oi++) {
+    const off = oi * stepOff
+    if (off >= B) break
+    let onSum = 0
+    let k = 0
+    while (true) {
+      const pos = Math.round(off + k * B)
+      if (pos >= len) break
+      if (pos >= 1) {
+        onSum += edge[pos]
+        if (blurRadius > 0) {
+          // Include subtle resized-edge bleed at pos-1 and pos+1 with reduced weight
+          if (pos - 1 >= 1) onSum += 0.35 * edge[pos - 1]
+          if (pos + 1 < len) onSum += 0.35 * edge[pos + 1]
+        }
+      }
+      k++
+    }
+    const ratio = Math.min(1, onSum / totalEnergy)
     if (ratio > bestCaptured) {
       bestCaptured = ratio
-      bestOffset = o
+      bestOffset = off
     }
   }
 
-  const score = bestCaptured - 1 / B
+  const score = bestCaptured - baselineFrac
   return { bestOffset, score, capturedRatio: bestCaptured }
 }
 
 /**
- * Detect mosaic block size B (in [3, 20]) and phase offsets (offsetX, offsetY)
- * directly from RGB gradients using excess captured edge energy maximization.
+ * Detect mosaic block size B (supports BOTH exact integers AND fractional pitches like 10.42px
+ * caused by screenshot resizing!) and phase offsets (offsetX, offsetY).
  */
 export function detectMosaicGridParams(
   rgba: Uint8ClampedArray,
@@ -191,21 +206,18 @@ export function detectMosaicGridParams(
   const edgeX = new Float64Array(width)
   const edgeY = new Float64Array(height)
 
-  // Horizontal gradient energy at column x: |I(x, y) - I(x-1, y)|
   for (let y = 0; y < height; y++) {
     const rowOff = y * width * 4
     for (let x = 1; x < width; x++) {
       const i = rowOff + x * 4
       const prev = i - 4
-      const d =
+      edgeX[x] +=
         Math.abs(rgba[i] - rgba[prev]) +
         Math.abs(rgba[i + 1] - rgba[prev + 1]) +
         Math.abs(rgba[i + 2] - rgba[prev + 2])
-      edgeX[x] += d
     }
   }
 
-  // Vertical gradient energy at row y: |I(x, y) - I(x, y-1)|
   for (let y = 1; y < height; y++) {
     const rowOff = y * width * 4
     const prevRowOff = (y - 1) * width * 4
@@ -222,36 +234,107 @@ export function detectMosaicGridParams(
   }
 
   const upperB = Math.min(maxB, Math.floor(Math.min(width, height) / 2))
-  let bestB = 8
-  let bestOx = 0
-  let bestOy = 0
-  let bestJointScore = -Infinity
-  let bestConfidence = 0
+
+  // Pass 1: Fast exact integer scan (handles unscaled screenshots with zero blur bias)
+  let bestIntB = 8
+  let bestIntOx = 0
+  let bestIntOy = 0
+  let bestIntScore = -Infinity
+  let bestIntConf = 0
 
   for (let B = minB; B <= upperB; B++) {
-    const sx = scoreAxisPeriod(edgeX, width, B)
-    const sy = scoreAxisPeriod(edgeY, height, B)
-    // Require both axes to explain mosaic edges well; penalize harmonics strongly
+    const sx = scoreFractionalAxisPeriod(edgeX, width, B, 0)
+    const sy = scoreFractionalAxisPeriod(edgeY, height, B, 0)
     const joint = sx.score + sy.score
-    if (joint > bestJointScore) {
-      bestJointScore = joint
-      bestB = B
-      bestOx = sx.bestOffset
-      bestOy = sy.bestOffset
-      bestConfidence = Math.max(0, Math.min(1, joint * 0.5 / (1 - 1 / B)))
+    if (joint > bestIntScore) {
+      bestIntScore = joint
+      bestIntB = B
+      bestIntOx = sx.bestOffset
+      bestIntOy = sy.bestOffset
+      bestIntConf = Math.max(0, Math.min(1, (joint * 0.5) / (1 - 1 / B)))
+    }
+  }
+
+  // If crisp integer grid already explains > 72% of edges cleanly, lock exact integer immediately
+  if (bestIntConf >= 0.72) {
+    return {
+      blockSize: bestIntB,
+      offsetX: Math.round(bestIntOx),
+      offsetY: Math.round(bestIntOy),
+      confidence: clamp01(bestIntConf),
+    }
+  }
+
+  // Pass 2: Fractional pitch scan (handles resized/compressed screenshots like B = 10.42px!)
+  let bestFracB = bestIntB
+  let bestFracOx = bestIntOx
+  let bestFracOy = bestIntOy
+  let bestFracScore = -Infinity
+
+  // Coarse 0.25px sweep
+  for (let b4 = minB * 4; b4 <= upperB * 4; b4++) {
+    const B = b4 * 0.25
+    const sx = scoreFractionalAxisPeriod(edgeX, width, B, 1)
+    const sy = scoreFractionalAxisPeriod(edgeY, height, B, 1)
+    const joint = sx.score + sy.score
+    if (joint > bestFracScore) {
+      bestFracScore = joint
+      bestFracB = B
+      bestFracOx = sx.bestOffset
+      bestFracOy = sy.bestOffset
+    }
+  }
+
+  // Fine 0.05px refinement around best coarse fractional B
+  const fineMin = Math.max(minB, bestFracB - 0.35)
+  const fineMax = Math.min(upperB, bestFracB + 0.35)
+  for (let b20 = Math.round(fineMin * 20); b20 <= Math.round(fineMax * 20); b20++) {
+    const B = b20 * 0.05
+    const sx = scoreFractionalAxisPeriod(edgeX, width, B, 1)
+    const sy = scoreFractionalAxisPeriod(edgeY, height, B, 1)
+    const joint = sx.score + sy.score
+    if (joint > bestFracScore) {
+      bestFracScore = joint
+      bestFracB = B
+      bestFracOx = sx.bestOffset
+      bestFracOy = sy.bestOffset
+    }
+  }
+
+  // Snap to exact integer if within 0.08px of an integer and integer score is close
+  const nearInt = Math.round(bestFracB)
+  if (Math.abs(bestFracB - nearInt) <= 0.08) {
+    bestFracB = nearInt
+    bestFracOx = Math.round(bestFracOx) % nearInt
+    bestFracOy = Math.round(bestFracOy) % nearInt
+  } else {
+    bestFracB = Math.round(bestFracB * 100) / 100
+  }
+
+  const fracConf = clamp01((bestFracScore * 0.5) / Math.max(0.2, 1 - 2.4 / bestFracB))
+
+  // Pick whichever has higher confidence (prefer exact integer on ties)
+  if (bestIntConf >= fracConf - 0.03) {
+    return {
+      blockSize: bestIntB,
+      offsetX: Math.round(bestIntOx),
+      offsetY: Math.round(bestIntOy),
+      confidence: clamp01(bestIntConf),
     }
   }
 
   return {
-    blockSize: bestB,
-    offsetX: bestOx,
-    offsetY: bestOy,
-    confidence: clamp01(bestConfidence),
+    blockSize: bestFracB,
+    offsetX: bestFracOx,
+    offsetY: bestFracOy,
+    confidence: fracConf,
   }
 }
 
 /**
- * Average 1D ink density into full B x B mosaic blocks starting at (offsetX, offsetY).
+ * Average 1D ink density into B x B mosaic blocks starting at (offsetX, offsetY).
+ * Supports fractional B (e.g. 10.42px) and avoids resized boundary-bleed pixels by sampling
+ * the clean interior core of each block.
  */
 export function buildInkBlockGrid(
   ink: Float32Array,
@@ -260,15 +343,18 @@ export function buildInkBlockGrid(
   blockSize: number,
   offsetX: number,
   offsetY: number,
-): { cols: number; rows: number; inkGrid: Float32Array; inkBounds: Rect } {
-  const B = Math.max(1, Math.round(blockSize))
-  const ox = ((Math.round(offsetX) % B) + B) % B
-  const oy = ((Math.round(offsetY) % B) + B) % B
+): { cols: number; rows: number; inkGrid: Float32Array; inkBounds: Rect; activeInkP95: number } {
+  const B = Math.max(1, blockSize)
+  const ox = ((offsetX % B) + B) % B
+  const oy = ((offsetY % B) + B) % B
 
   const cols = Math.max(1, Math.floor((width - ox) / B))
   const rows = Math.max(1, Math.floor((height - oy) / B))
   const inkGrid = new Float32Array(rows * cols)
-  const invArea = 1 / (B * B)
+  const activeVals: number[] = []
+
+  // Trim 1px inset for larger/fractional blocks to avoid JPEG/resizing bleed at block edges
+  const inset = B >= 6 ? 1 : 0
 
   let minC = cols
   let maxC = -1
@@ -276,19 +362,26 @@ export function buildInkBlockGrid(
   let maxR = -1
 
   for (let r = 0; r < rows; r++) {
-    const py0 = oy + r * B
+    const py0 = Math.max(0, Math.round(oy + r * B) + inset)
+    const py1 = Math.min(height, Math.max(py0 + 1, Math.round(oy + (r + 1) * B) - inset))
     for (let c = 0; c < cols; c++) {
-      const px0 = ox + c * B
+      const px0 = Math.max(0, Math.round(ox + c * B) + inset)
+      const px1 = Math.min(width, Math.max(px0 + 1, Math.round(ox + (c + 1) * B) - inset))
       let sum = 0
-      for (let dy = 0; dy < B; dy++) {
-        const rowBase = (py0 + dy) * width + px0
-        for (let dx = 0; dx < B; dx++) {
-          sum += ink[rowBase + dx]
+      let cnt = 0
+      for (let y = py0; y < py1; y++) {
+        const rowBase = y * width
+        for (let x = px0; x < px1; x++) {
+          sum += ink[rowBase + x]
+          cnt++
         }
       }
-      const val = sum * invArea
+      const val = cnt > 0 ? sum / cnt : 0
       inkGrid[r * cols + c] = val
-      if (val > 0.035) {
+      if (val > 0.05) {
+        activeVals.push(val)
+      }
+      if (val > 0.04) {
         if (c < minC) minC = c
         if (c > maxC) maxC = c
         if (r < minR) minR = r
@@ -297,13 +390,19 @@ export function buildInkBlockGrid(
     }
   }
 
-  // Fallback bounds if almost empty
+  activeVals.sort((a, b) => a - b)
+  const activeInkP95 =
+    activeVals.length > 0
+      ? activeVals[Math.min(activeVals.length - 1, Math.floor(activeVals.length * 0.95))]
+      : 0
+
   if (maxC < minC || maxR < minR) {
     return {
       cols,
       rows,
       inkGrid,
       inkBounds: { x: ox, y: oy, w: cols * B, h: rows * B },
+      activeInkP95,
     }
   }
 
@@ -314,16 +413,18 @@ export function buildInkBlockGrid(
     h: (maxR - minR + 1) * B,
   }
 
-  return { cols, rows, inkGrid, inkBounds }
+  return { cols, rows, inkGrid, inkBounds, activeInkP95 }
 }
 
 /**
- * Full ROI analysis pipeline: bubble colors -> 1D ink -> grid detection -> block grid.
+ * Full ROI analysis pipeline: bubble colors -> 1D ink -> fractional grid detection
+ * -> block grid -> automatic point-vs-box sampling operator classification.
  */
 export function analyzeMosaicRoi(
   roiImageData: ImageData,
   theme: BubbleTheme = 'auto',
   manualGrid?: { blockSize: number; offsetX: number; offsetY: number },
+  samplingModePref: MosaicSamplingMode = 'auto',
 ): GridInfo {
   const { data, width, height } = roiImageData
   const { bgColor, fgColor } = detectBubbleColors(data, width, height, theme)
@@ -339,7 +440,7 @@ export function analyzeMosaicRoi(
     ? { ...manualGrid, confidence: 1 }
     : detectMosaicGridParams(data, width, height)
 
-  const { cols, rows, inkGrid, inkBounds } = buildInkBlockGrid(
+  const { cols, rows, inkGrid, inkBounds, activeInkP95 } = buildInkBlockGrid(
     ink,
     width,
     height,
@@ -348,11 +449,24 @@ export function analyzeMosaicRoi(
     detected.offsetY,
   )
 
+  // Point-sampled (WeChat native) mosaics exhibit high-density solid ink blocks (p95 > 0.68),
+  // whereas full-area box-averaged mosaics average thin strokes with background (p95 <= 0.65).
+  const samplingMode: 'point' | 'box' =
+    samplingModePref === 'auto'
+      ? activeInkP95 > 0.68 && detected.blockSize >= 5
+        ? 'point'
+        : 'box'
+      : samplingModePref
+
   return {
     blockSize: detected.blockSize,
     offsetX: detected.offsetX,
     offsetY: detected.offsetY,
     confidence: detected.confidence,
+    samplingMode,
+    sampleTapU: 0.5,
+    sampleTapV: 0.5,
+    activeInkP95,
     cols,
     rows,
     inkGrid,

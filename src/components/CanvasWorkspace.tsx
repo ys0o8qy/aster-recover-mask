@@ -398,8 +398,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 自动标定透视
               </span>
               <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-emerald-300">
-                B={gridInfo.blockSize}px · ({gridInfo.offsetX}, {gridInfo.offsetY}) ·{' '}
+                B={Number.isInteger(gridInfo.blockSize) ? gridInfo.blockSize : gridInfo.blockSize.toFixed(2)}px · ({gridInfo.offsetX}, {gridInfo.offsetY}) ·{' '}
                 {gridInfo.cols}×{gridInfo.rows} 块
+              </span>
+              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
+                {gridInfo.samplingMode === 'point' ? '点采样(微信原生)' : '块均值(Box)'}
               </span>
               <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">
                 周期置信度 {Math.round(gridInfo.confidence * 100)}%

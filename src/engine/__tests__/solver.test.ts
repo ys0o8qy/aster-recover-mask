@@ -7,7 +7,7 @@ import {
 } from '../imageAnalysis'
 import { solveMosaic } from '../solver'
 import type { GridInfo, TextCalibration } from '../types'
-import { applyBoxMosaic } from '../wechatSimulator'
+import { applyBoxMosaic, applyPointMosaic } from '../wechatSimulator'
 
 /**
  * Deterministic 14x20 synthetic stroke rasterizer for headless Node testing
@@ -243,6 +243,7 @@ function makeMosaickedScene(
   originY: number,
   textX = 14,
   baselineY = 38,
+  sampling: 'box' | 'point' = 'box',
 ): { rgba: Uint8ClampedArray; width: number; height: number; grid: GridInfo; cal: TextCalibration } {
   const width = Math.max(180, Math.ceil(rasterizer.measureWidth(text, '') + textX * 2 + 24))
   const height = 56
@@ -260,7 +261,11 @@ function makeMosaickedScene(
   }
 
   const fakeImageData = { data: rgba, width, height } as ImageData
-  applyBoxMosaic(fakeImageData, { x: 0, y: 0, w: width, h: height }, blockSize, originX, originY)
+  if (sampling === 'point') {
+    applyPointMosaic(fakeImageData, { x: 0, y: 0, w: width, h: height }, blockSize, originX, originY)
+  } else {
+    applyBoxMosaic(fakeImageData, { x: 0, y: 0, w: width, h: height }, blockSize, originX, originY)
+  }
 
   const detected = detectMosaicGridParams(rgba, width, height)
   const { ink: extractedInk, colorDeviation, unrecoverableWarning } = extractInkDensity(
@@ -270,7 +275,7 @@ function makeMosaickedScene(
     bg,
     fg,
   )
-  const { cols, rows, inkGrid, inkBounds } = buildInkBlockGrid(
+  const { cols, rows, inkGrid, inkBounds, activeInkP95 } = buildInkBlockGrid(
     extractedInk,
     width,
     height,
@@ -284,6 +289,10 @@ function makeMosaickedScene(
     offsetX: detected.offsetX,
     offsetY: detected.offsetY,
     confidence: detected.confidence,
+    samplingMode: activeInkP95 > 0.68 && detected.blockSize >= 5 ? 'point' : 'box',
+    sampleTapU: 0.5,
+    sampleTapV: 0.5,
+    activeInkP95,
     cols,
     rows,
     inkGrid,
@@ -398,5 +407,36 @@ describe('Linear-Additivity Beam Search Mosaic Recovery', () => {
     expect(result.candidates[0]?.text).toBe('13895276')
     expect(result.bestAlignDx).toBe(2)
     expect(result.bestAlignDy).toBe(-2)
+  })
+
+  it('auto-classifies WeChat native point-sampled mosaic and recovers digits', () => {
+    const scene6 = makeMosaickedScene(rast, '849206', 6, 3, 2, 14, 38, 'point')
+    expect(scene6.grid.samplingMode).toBe('point')
+    expect(scene6.grid.activeInkP95).toBeGreaterThan(0.68)
+
+    const res6 = solveMosaic(rast, scene6.grid, scene6.cal, {
+      mode: 'digits',
+      template: '',
+      pinnedChars: {},
+      beamWidth: 48,
+      lmWeight: 0,
+      autoAlign: false,
+      topK: 10,
+    })
+    expect(res6.candidates[0]?.text).toBe('849206')
+
+    // At coarser B=8 point-sampling, true ground truth must be in Top-3 with near-zero RMSE
+    const scene8 = makeMosaickedScene(rast, '849206', 8, 3, 2, 14, 38, 'point')
+    expect(scene8.grid.samplingMode).toBe('point')
+    const res8 = solveMosaic(rast, scene8.grid, scene8.cal, {
+      mode: 'digits',
+      template: '',
+      pinnedChars: {},
+      beamWidth: 48,
+      lmWeight: 0,
+      autoAlign: false,
+      topK: 10,
+    })
+    expect(res8.candidates.slice(0, 3).map((c) => c.text)).toContain('849206')
   })
 })

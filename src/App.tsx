@@ -26,6 +26,7 @@ import type { WorkerResponse, WorkerSolveRequest } from './engine/solver.worker'
 import type {
   BubbleTheme,
   GridInfo,
+  MosaicSamplingMode,
   RecoveryResult,
   Rect,
   SimulatedSample,
@@ -57,9 +58,11 @@ export function App() {
   const [simBlockSize, setSimBlockSize] = useState(SIMULATOR_PRESETS[0].blockSize)
   const [simFontSize, setSimFontSize] = useState(SIMULATOR_PRESETS[0].fontSize)
   const [simJpegQ, setSimJpegQ] = useState(SIMULATOR_PRESETS[0].jpegQuality)
+  const [simSampling, setSimSampling] = useState<'point' | 'box'>('point')
 
   // Analysis & manual grid overrides
   const [bubbleTheme, setBubbleTheme] = useState<BubbleTheme>('auto')
+  const [samplingModePref, setSamplingModePref] = useState<MosaicSamplingMode>('auto')
   const [manualGrid, setManualGrid] = useState<{
     blockSize: number
     offsetX: number
@@ -127,12 +130,12 @@ export function App() {
     }
   }, [])
 
-  // Compute GridInfo whenever imageData / roi / theme / manualGrid changes
+  // Compute GridInfo whenever imageData / roi / theme / manualGrid / samplingModePref changes
   const gridInfo: GridInfo | null = useMemo(() => {
     if (!imageData || !roi) return null
     const cropped = cropImageData(imageData, roi)
-    return analyzeMosaicRoi(cropped, bubbleTheme, manualGrid ?? undefined)
-  }, [imageData, roi, bubbleTheme, manualGrid])
+    return analyzeMosaicRoi(cropped, bubbleTheme, manualGrid ?? undefined, samplingModePref)
+  }, [imageData, roi, bubbleTheme, manualGrid, samplingModePref])
 
   // Apply a selected auto-detected region to ROI & calibration
   const applyDetectedRegion = useCallback((region: DetectedMosaicRegion) => {
@@ -154,18 +157,19 @@ export function App() {
   // Run full zero-selection auto-detection on any ImageData
   const runAutoDetect = useCallback(
     (data: ImageData, theme: BubbleTheme = 'auto') => {
-      const report = autoDetectMosaics(data, theme)
+      const report = autoDetectMosaics(data, theme, samplingModePref)
       setDetectionReport(report)
       setManualDragEnabled(false)
 
       if (report.regions.length > 0) {
         const first = report.regions[0]
         applyDetectedRegion(first)
+        const modeLabel = first.gridInfo.samplingMode === 'point' ? '微信点采样' : '块均值'
         const fontNote = report.detectedClearFontSize
-          ? `，并从同图 ${report.clearLinesSampled} 行未打码明文自动标定字号 ${report.detectedClearFontSize}px`
-          : `，已根据马赛克高度自动估算字号 ${first.layout.fontSize}px`
+          ? `，从明文自标定字号 ${report.detectedClearFontSize}px`
+          : `，估算字号 ${first.layout.fontSize}px`
         setCalibrationHint(
-          `全自动定位完成（${report.elapsedMs}ms）：检出 ${report.regions.length} 处马赛克（主块 B=${report.dominantBlockSize}px）${fontNote}。`,
+          `全自动定位完成（${report.elapsedMs}ms）：检出 ${report.regions.length} 处马赛克（B=${report.dominantBlockSize}px · ${modeLabel}${fontNote}）。`,
         )
       } else {
         setSelectedRegionId(null)
@@ -176,7 +180,7 @@ export function App() {
       }
       return report
     },
-    [applyDetectedRegion],
+    [applyDetectedRegion, samplingModePref],
   )
 
   // Trigger solve (runs in Web Worker; falls back cleanly to main thread if needed)
@@ -269,6 +273,7 @@ export function App() {
         theme: opts.theme,
         blockSize: opts.blockSize,
         fontSize: opts.fontSize,
+        samplingMode: simSampling,
         jpegQuality: opts.jpegQuality,
       })
 
@@ -302,7 +307,7 @@ export function App() {
         })
       }
     },
-    [mode, template, runAutoDetect, runSolve],
+    [mode, template, simSampling, runAutoDetect, runSolve],
   )
 
   // Generate default Astra-like sample on initial mount & auto-detect without manual selection
@@ -599,6 +604,17 @@ export function App() {
                 px
               </span>
               <span>
+                马赛克算子：
+                <select
+                  value={simSampling}
+                  onChange={(e) => setSimSampling(e.target.value as 'point' | 'box')}
+                  className="ml-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-300"
+                >
+                  <option value="point">微信原生点采样 (2×2)</option>
+                  <option value="box">传统块均值 (Box)</option>
+                </select>
+              </span>
+              <span>
                 JPEG 压缩质量：
                 <select
                   value={simJpegQ}
@@ -733,6 +749,19 @@ export function App() {
                     onChange={(e) => setBeamWidth(Math.max(8, Number(e.target.value) || 48))}
                     className="mt-0.5 w-full rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 font-mono text-zinc-200"
                   />
+                </div>
+
+                <div>
+                  <label className="text-zinc-500">采样算子</label>
+                  <select
+                    value={samplingModePref}
+                    onChange={(e) => setSamplingModePref(e.target.value as MosaicSamplingMode)}
+                    className="mt-0.5 w-full rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 text-zinc-200"
+                  >
+                    <option value="auto">自动判别</option>
+                    <option value="point">微信点采样</option>
+                    <option value="box">块均值 Box</option>
+                  </select>
                 </div>
 
                 <div>

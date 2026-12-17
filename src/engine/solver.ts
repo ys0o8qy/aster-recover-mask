@@ -167,8 +167,10 @@ function evaluateExtension(
 
   const B = atlas.blockSize
   const relX = state.x - offsetX
-  const colOfX = Math.floor(relX / B)
-  const phase = ((Math.round(relX) % B) + B) % B
+  const colFloat = relX / B
+  const colOfX = Math.floor(colFloat)
+  const frac = colFloat - colOfX
+  const phase = Math.min(atlas.phaseBins - 1, Math.max(0, Math.round(frac * atlas.phaseBins) % atlas.phaseBins))
   const tpl = entry.phases[phase]
 
   // Copy state.buf into scratchBuf

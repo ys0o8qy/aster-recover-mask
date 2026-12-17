@@ -99,11 +99,13 @@ export interface GlyphEntry {
 
 export interface GlyphAtlas {
   blockSize: number
+  phaseBins: number
   rows: number
   entries: Map<string, GlyphEntry>
   fontSpec: string
   baselineY: number
   inkGain: number
+  samplingMode: 'point' | 'box'
 }
 
 export function buildFontSpec(cal: Pick<TextCalibration, 'fontWeight' | 'fontSize' | 'fontFamily'>): string {
@@ -111,28 +113,75 @@ export function buildFontSpec(cal: Pick<TextCalibration, 'fontWeight' | 'fontSiz
 }
 
 /**
+ * Sample a single block (px0..px1, py0..py1) from a 1D ink raster using either
+ * 'box' (full-area average) or 'point' (WeChat native 2x2 bilinear tap at (u, v)).
+ */
+function sampleBlockInk(
+  ink: Float32Array,
+  rasterW: number,
+  rasterH: number,
+  x0: number,
+  x1: number,
+  y0: number,
+  y1: number,
+  mode: 'point' | 'box',
+  tapU: number,
+  tapV: number,
+  gain: number,
+): number {
+  if (mode === 'point') {
+    const ix = Math.floor(x0 + tapU * (x1 - x0))
+    const iy = Math.floor(y0 + tapV * (y1 - y0))
+    const get = (x: number, y: number) => {
+      if (x < 0 || x >= rasterW || y < 0 || y >= rasterH) return 0
+      return ink[y * rasterW + x]
+    }
+    const val =
+      0.25 * (get(ix, iy) + get(ix + 1, iy) + get(ix, iy + 1) + get(ix + 1, iy + 1))
+    return Math.min(1, val * gain)
+  }
+
+  const px0 = Math.max(0, Math.round(x0))
+  const px1 = Math.min(rasterW, Math.max(px0 + 1, Math.round(x1)))
+  const py0 = Math.max(0, Math.round(y0))
+  const py1 = Math.min(rasterH, Math.max(py0 + 1, Math.round(y1)))
+  let sum = 0
+  let cnt = 0
+  for (let y = py0; y < py1; y++) {
+    const rowBase = y * rasterW
+    for (let x = px0; x < px1; x++) {
+      sum += ink[rowBase + x]
+      cnt++
+    }
+  }
+  return cnt > 0 ? Math.min(1, (sum / cnt) * gain) : 0
+}
+
+/**
  * Precompute exact per-block ink density contributions for all unique characters
- * across all horizontal phases p in [0, B - 1].
+ * across horizontal phases p in [0, phaseBins - 1].
  *
- * Exploits Box Filter linearity: adjacent characters' block densities sum linearly!
+ * Supports fractional blockSize B and both 'box' (area average) and 'point' (WeChat native tap) models.
  */
 export function buildGlyphAtlas(
   rasterizer: TextRasterizer,
   chars: string[],
-  grid: Pick<GridInfo, 'blockSize' | 'offsetY' | 'rows'>,
+  grid: Pick<GridInfo, 'blockSize' | 'offsetY' | 'rows' | 'samplingMode' | 'sampleTapU' | 'sampleTapV'>,
   cal: Pick<TextCalibration, 'fontFamily' | 'fontSize' | 'fontWeight' | 'baselineY' | 'inkGain'>,
   alignDy = 0,
 ): GlyphAtlas {
   const B = grid.blockSize
+  const phaseBins = Math.max(2, Math.round(B))
   const rows = grid.rows
   const oy = grid.offsetY
   const fontSpec = buildFontSpec(cal)
   const baselineY = cal.baselineY + alignDy
   const gain = cal.inkGain || 1
-  const invArea = gain / (B * B)
+  const mode = grid.samplingMode ?? 'box'
+  const tapU = grid.sampleTapU ?? 0.5
+  const tapV = grid.sampleTapV ?? 0.5
 
-  const scratchH = oy + rows * B
-  // Left padding of 1 full block so negative left-bearings never clip
+  const scratchH = Math.ceil(oy + rows * B) + 2
   const padCols = 1
   const padPx = padCols * B
 
@@ -142,37 +191,44 @@ export function buildGlyphAtlas(
   for (const ch of uniqueChars) {
     const advance = rasterizer.measureWidth(ch, fontSpec)
     const totalCols = Math.max(3, Math.ceil((padPx + advance + 2 * B) / B))
-    const scratchW = totalCols * B
-    const phases: GlyphPhaseTemplate[] = new Array(B)
+    const scratchW = Math.ceil(totalCols * B) + 2
+    const phases: GlyphPhaseTemplate[] = new Array(phaseBins)
 
-    for (let phase = 0; phase < B; phase++) {
+    for (let phase = 0; phase < phaseBins; phase++) {
+      const phaseOffsetPx = (phase / phaseBins) * B
       const ink = rasterizer.rasterizeInk(
         ch,
         scratchW,
         scratchH,
-        padPx + phase,
+        padPx + phaseOffsetPx,
         baselineY,
         fontSpec,
       )
 
-      // Downsample onto totalCols x rows block grid
       const rawBlocks = new Float32Array(totalCols * rows)
       let firstCol = totalCols
       let lastCol = -1
 
       for (let c = 0; c < totalCols; c++) {
-        const px0 = c * B
+        const bx0 = c * B
+        const bx1 = (c + 1) * B
         let colMax = 0
         for (let r = 0; r < rows; r++) {
-          const py0 = oy + r * B
-          let sum = 0
-          for (let dy = 0; dy < B; dy++) {
-            const rowBase = (py0 + dy) * scratchW + px0
-            for (let dx = 0; dx < B; dx++) {
-              sum += ink[rowBase + dx]
-            }
-          }
-          const val = sum * invArea
+          const by0 = oy + r * B
+          const by1 = oy + (r + 1) * B
+          const val = sampleBlockInk(
+            ink,
+            scratchW,
+            scratchH,
+            bx0,
+            bx1,
+            by0,
+            by1,
+            mode,
+            tapU,
+            tapV,
+            gain,
+          )
           rawBlocks[c * rows + r] = val
           if (val > colMax) colMax = val
         }
@@ -183,7 +239,6 @@ export function buildGlyphAtlas(
       }
 
       if (lastCol < firstCol) {
-        // Space or blank glyph
         phases[phase] = {
           dcStart: 0,
           numCols: 0,
@@ -205,22 +260,26 @@ export function buildGlyphAtlas(
 
   return {
     blockSize: B,
+    phaseBins,
     rows,
     entries,
     fontSpec,
     baselineY,
     inkGain: gain,
+    samplingMode: mode,
   }
 }
 
 /**
- * Exact full-string forward render + box-filter downsample onto the observed (rows x cols) grid.
- * Used to verify top Beam Search candidates with zero approximation error (including kerning).
+ * Exact full-string forward render + mosaic sampling onto the observed (rows x cols) grid.
  */
 export function renderFullStringToGrid(
   rasterizer: TextRasterizer,
   text: string,
-  grid: Pick<GridInfo, 'blockSize' | 'offsetX' | 'offsetY' | 'rows' | 'cols'>,
+  grid: Pick<
+    GridInfo,
+    'blockSize' | 'offsetX' | 'offsetY' | 'rows' | 'cols' | 'samplingMode' | 'sampleTapU' | 'sampleTapV'
+  >,
   cal: Pick<TextCalibration, 'fontFamily' | 'fontSize' | 'fontWeight' | 'textX' | 'baselineY' | 'inkGain'>,
   alignDx = 0,
   alignDy = 0,
@@ -233,10 +292,12 @@ export function renderFullStringToGrid(
   const { offsetX: ox, offsetY: oy, rows, cols } = grid
   const fontSpec = buildFontSpec(cal)
   const gain = cal.inkGain || 1
-  const invArea = gain / (B * B)
+  const mode = grid.samplingMode ?? 'box'
+  const tapU = grid.sampleTapU ?? 0.5
+  const tapV = grid.sampleTapV ?? 0.5
 
-  const canvasW = ox + cols * B
-  const canvasH = oy + rows * B
+  const canvasW = Math.ceil(ox + cols * B) + 2
+  const canvasH = Math.ceil(oy + rows * B) + 2
   const startX = cal.textX + alignDx
   const baselineY = cal.baselineY + alignDy
 
@@ -244,22 +305,27 @@ export function renderFullStringToGrid(
   const simGrid = new Float32Array(rows * cols)
 
   for (let r = 0; r < rows; r++) {
-    const py0 = oy + r * B
+    const by0 = oy + r * B
+    const by1 = oy + (r + 1) * B
     for (let c = 0; c < cols; c++) {
-      const px0 = ox + c * B
-      let sum = 0
-      for (let dy = 0; dy < B; dy++) {
-        const rowBase = (py0 + dy) * canvasW + px0
-        for (let dx = 0; dx < B; dx++) {
-          sum += ink[rowBase + dx]
-        }
-      }
-      const val = sum * invArea
-      simGrid[r * cols + c] = val > 1 ? 1 : val
+      const bx0 = ox + c * B
+      const bx1 = ox + (c + 1) * B
+      simGrid[r * cols + c] = sampleBlockInk(
+        ink,
+        canvasW,
+        canvasH,
+        bx0,
+        bx1,
+        by0,
+        by1,
+        mode,
+        tapU,
+        tapV,
+        gain,
+      )
     }
   }
 
-  // Compute exact character X spans via cumulative measureText
   const chars = Array.from(text)
   const charSpans: Array<{ char: string; x0: number; x1: number }> = []
   let prevW = 0
