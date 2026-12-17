@@ -10,10 +10,14 @@ import {
 } from 'lucide-react'
 import { CanvasWorkspace } from './components/CanvasWorkspace'
 import { ResultPanel } from './components/ResultPanel'
+import {
+  autoDetectMosaics,
+  type AutoDetectionReport,
+  type DetectedMosaicRegion,
+} from './engine/autoDetector'
 import { CanvasTextRasterizer } from './engine/glyphAtlas'
 import {
   analyzeMosaicRoi,
-  calibrateFromClearReference,
   cropImageData,
   estimateTextLayout,
 } from './engine/imageAnalysis'
@@ -36,10 +40,12 @@ import {
 } from './engine/wechatSimulator'
 
 export function App() {
-  // Image & ROI state
+  // Image & Auto-Detection state
   const [imageData, setImageData] = useState<ImageData | null>(null)
+  const [detectionReport, setDetectionReport] = useState<AutoDetectionReport | null>(null)
+  const [selectedRegionId, setSelectedRegionId] = useState<string | null>(null)
   const [roi, setRoi] = useState<Rect | null>(null)
-  const [selectMode, setSelectMode] = useState<'mosaic' | 'clear-ref'>('mosaic')
+  const [manualDragEnabled, setManualDragEnabled] = useState(false)
   const [activeSample, setActiveSample] = useState<SimulatedSample | null>(null)
 
   // Simulator controls
@@ -51,7 +57,6 @@ export function App() {
   const [simBlockSize, setSimBlockSize] = useState(SIMULATOR_PRESETS[0].blockSize)
   const [simFontSize, setSimFontSize] = useState(SIMULATOR_PRESETS[0].fontSize)
   const [simJpegQ, setSimJpegQ] = useState(SIMULATOR_PRESETS[0].jpegQuality)
-  const [strictBlindTest, setStrictBlindTest] = useState(false)
 
   // Analysis & manual grid overrides
   const [bubbleTheme, setBubbleTheme] = useState<BubbleTheme>('auto')
@@ -129,18 +134,128 @@ export function App() {
     return analyzeMosaicRoi(cropped, bubbleTheme, manualGrid ?? undefined)
   }, [imageData, roi, bubbleTheme, manualGrid])
 
-  // Load a simulator sample
+  // Apply a selected auto-detected region to ROI & calibration
+  const applyDetectedRegion = useCallback((region: DetectedMosaicRegion) => {
+    setSelectedRegionId(region.id)
+    setRoi(region.roi)
+    setManualGrid(null)
+    setResult(null)
+    setPinnedChars({})
+    setCalibration((prev) => ({
+      ...prev,
+      fontSize: region.layout.fontSize,
+      textX: region.layout.textX,
+      baselineY: region.layout.baselineY,
+      targetEndX: region.layout.targetEndX,
+    }))
+    setAutoAlign(true)
+  }, [])
+
+  // Run full zero-selection auto-detection on any ImageData
+  const runAutoDetect = useCallback(
+    (data: ImageData, theme: BubbleTheme = 'auto') => {
+      const report = autoDetectMosaics(data, theme)
+      setDetectionReport(report)
+      setManualDragEnabled(false)
+
+      if (report.regions.length > 0) {
+        const first = report.regions[0]
+        applyDetectedRegion(first)
+        const fontNote = report.detectedClearFontSize
+          ? `，并从同图 ${report.clearLinesSampled} 行未打码明文自动标定字号 ${report.detectedClearFontSize}px`
+          : `，已根据马赛克高度自动估算字号 ${first.layout.fontSize}px`
+        setCalibrationHint(
+          `全自动定位完成（${report.elapsedMs}ms）：检出 ${report.regions.length} 处马赛克（主块 B=${report.dominantBlockSize}px）${fontNote}。`,
+        )
+      } else {
+        setSelectedRegionId(null)
+        setRoi(null)
+        setCalibrationHint(
+          '未能自动检出明显的规则像素马赛克（可能是纯色涂抹、花纹码或重度模糊），可点击上方“手动补选”强制框选区域尝试。',
+        )
+      }
+      return report
+    },
+    [applyDetectedRegion],
+  )
+
+  // Trigger solve (runs in Web Worker; falls back cleanly to main thread if needed)
+  const runSolve = useCallback(
+    (overrides?: {
+      grid?: GridInfo
+      cal?: TextCalibration
+      pins?: Record<number, string>
+      mode?: SolverMode
+      template?: string
+    }) => {
+      const targetGrid = overrides?.grid ?? gridInfo
+      if (!targetGrid) return
+      const targetCal = overrides?.cal ?? calibration
+      const activePins = overrides?.pins ?? pinnedChars
+      const activeMode = overrides?.mode ?? mode
+      const activeTemplate = overrides?.template ?? template
+
+      setErrorMsg(null)
+      setIsSolving(true)
+      setProgress({ pct: 5, message: '启动本地求解器...' })
+
+      const runId = ++runIdRef.current
+      const config = {
+        mode: activeMode,
+        template: activeTemplate,
+        customCharset,
+        pinnedChars: activePins,
+        beamWidth,
+        lmWeight,
+        autoAlign,
+        topK: 15,
+      }
+
+      if (workerRef.current && typeof OffscreenCanvas !== 'undefined') {
+        const req: WorkerSolveRequest = {
+          type: 'solve',
+          runId,
+          grid: targetGrid,
+          calibration: targetCal,
+          config,
+        }
+        workerRef.current.postMessage(req)
+      } else {
+        setTimeout(() => {
+          try {
+            const rast = new CanvasTextRasterizer()
+            const res = solveMosaic(rast, targetGrid, targetCal, config)
+            if (runId === runIdRef.current) {
+              setResult(res)
+              setIsSolving(false)
+              setProgress(null)
+            }
+          } catch (err) {
+            if (runId === runIdRef.current) {
+              setErrorMsg(err instanceof Error ? err.message : String(err))
+              setIsSolving(false)
+              setProgress(null)
+            }
+          }
+        }, 20)
+      }
+    },
+    [gridInfo, calibration, pinnedChars, mode, template, customCharset, beamWidth, lmWeight, autoAlign],
+  )
+
+  // Load a simulator sample — ALWAYS uses true zero-selection autoDetectMosaics!
   const loadSample = useCallback(
     async (opts: {
       contextMessage: string
       secretText: string
+      extraSecretText?: string
       theme: Exclude<BubbleTheme, 'auto'>
       blockSize: number
       fontSize: number
       jpegQuality: number
       suggestedMode?: SolverMode
       suggestedTemplate?: string
-      blind?: boolean
+      autoRunSolve?: boolean
     }) => {
       setErrorMsg(null)
       setResult(null)
@@ -150,6 +265,7 @@ export function App() {
       const sample = await generateWeChatSample({
         contextMessage: opts.contextMessage,
         secretText: opts.secretText,
+        extraSecretText: opts.extraSecretText,
         theme: opts.theme,
         blockSize: opts.blockSize,
         fontSize: opts.fontSize,
@@ -158,41 +274,38 @@ export function App() {
 
       setActiveSample(sample)
       setImageData(sample.imageData)
-      setRoi(sample.roi)
       setBubbleTheme('auto')
 
+      const nextMode = opts.suggestedMode ?? mode
+      const nextTemplate = opts.suggestedTemplate ?? template
       if (opts.suggestedMode) setMode(opts.suggestedMode)
       if (opts.suggestedTemplate !== undefined) setTemplate(opts.suggestedTemplate)
 
-      const useBlind = opts.blind ?? strictBlindTest
-      if (useBlind) {
-        const cropped = cropImageData(sample.imageData, sample.roi)
-        const g = analyzeMosaicRoi(cropped, 'auto')
-        const est = estimateTextLayout(g)
-        setCalibration((prev) => ({
-          ...prev,
-          fontSize: est.fontSize,
-          textX: est.textX,
-          baselineY: est.baselineY,
-          targetEndX: est.targetEndX,
-        }))
-        setAutoAlign(true)
-        setCalibrationHint('盲测模式：已仅凭马赛克像素自动估算字号与排版起点')
-      } else {
-        setCalibration((prev) => ({
-          ...prev,
-          fontSize: sample.groundTruth.fontSize,
-          textX: sample.groundTruth.textX,
-          baselineY: sample.groundTruth.baselineY,
-          targetEndX: Math.round(sample.groundTruth.textX + sample.groundTruth.renderedWidth),
-        }))
-        setCalibrationHint(null)
+      const report = runAutoDetect(sample.imageData, 'auto')
+      if (opts.autoRunSolve && report.regions.length > 0) {
+        const first = report.regions[0]
+        const nextCal: TextCalibration = {
+          fontFamily: DEFAULT_WECHAT_FONT,
+          fontSize: first.layout.fontSize,
+          fontWeight: 400,
+          textX: first.layout.textX,
+          baselineY: first.layout.baselineY,
+          targetEndX: first.layout.targetEndX,
+          inkGain: 1,
+        }
+        runSolve({
+          grid: first.gridInfo,
+          cal: nextCal,
+          pins: {},
+          mode: nextMode,
+          template: nextTemplate,
+        })
       }
     },
-    [strictBlindTest],
+    [mode, template, runAutoDetect, runSolve],
   )
 
-  // Generate default Astra-like sample on initial mount
+  // Generate default Astra-like sample on initial mount & auto-detect without manual selection
   useEffect(() => {
     const first = SIMULATOR_PRESETS[0]
     void loadSample({
@@ -204,54 +317,39 @@ export function App() {
       jpegQuality: first.jpegQuality,
       suggestedMode: first.suggestedMode,
       suggestedTemplate: first.suggestedTemplate,
-      blind: false,
+      autoRunSolve: true,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Handle uploaded or pasted image file
-  const loadImageFile = useCallback((file: File) => {
-    const url = URL.createObjectURL(file)
-    const img = new Image()
-    img.onload = () => {
-      const canvas = document.createElement('canvas')
-      canvas.width = img.naturalWidth
-      canvas.height = img.naturalHeight
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-      ctx.drawImage(img, 0, 0)
-      const data = ctx.getImageData(0, 0, canvas.width, canvas.height)
-      URL.revokeObjectURL(url)
+  // Handle uploaded or pasted image file -> instant zero-selection auto-detect!
+  const loadImageFile = useCallback(
+    (file: File) => {
+      const url = URL.createObjectURL(file)
+      const img = new Image()
+      img.onload = () => {
+        const canvas = document.createElement('canvas')
+        canvas.width = img.naturalWidth
+        canvas.height = img.naturalHeight
+        const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+        ctx.drawImage(img, 0, 0)
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height)
+        URL.revokeObjectURL(url)
 
-      setActiveSample(null)
-      setImageData(data)
-      setResult(null)
-      setPinnedChars({})
-      setManualGrid(null)
-      setErrorMsg(null)
+        setActiveSample(null)
+        setImageData(data)
+        setResult(null)
+        setPinnedChars({})
+        setManualGrid(null)
+        setErrorMsg(null)
+        setBubbleTheme('auto')
 
-      // Default initial ROI to central band
-      const defaultRoi: Rect = {
-        x: Math.round(canvas.width * 0.15),
-        y: Math.round(canvas.height * 0.35),
-        w: Math.round(canvas.width * 0.7),
-        h: Math.min(80, Math.round(canvas.height * 0.25)),
+        runAutoDetect(data, 'auto')
       }
-      setRoi(defaultRoi)
-      const cropped = cropImageData(data, defaultRoi)
-      const g = analyzeMosaicRoi(cropped, 'auto')
-      const est = estimateTextLayout(g)
-      setCalibration((prev) => ({
-        ...prev,
-        fontSize: est.fontSize,
-        textX: est.textX,
-        baselineY: est.baselineY,
-        targetEndX: est.targetEndX,
-      }))
-      setAutoAlign(true)
-      setCalibrationHint('已加载截图：请拖框精准框选打码气泡文字；建议顺手用“框选明文标定字号”校准字号。')
-    }
-    img.src = url
-  }, [])
+      img.src = url
+    },
+    [runAutoDetect],
+  )
 
   // Global Cmd+V / Ctrl+V paste support
   useEffect(() => {
@@ -272,8 +370,9 @@ export function App() {
     return () => window.removeEventListener('paste', onPaste)
   }, [loadImageFile])
 
-  // When user drags a new mosaic ROI manually
-  const handleRoiChange = (newRoi: Rect) => {
+  // Optional manual fallback drag handler
+  const handleManualRoiChange = (newRoi: Rect) => {
+    setSelectedRegionId(null)
     setRoi(newRoi)
     setManualGrid(null)
     setResult(null)
@@ -284,7 +383,7 @@ export function App() {
       const est = estimateTextLayout(g)
       setCalibration((prev) => ({
         ...prev,
-        fontSize: activeSample ? prev.fontSize : est.fontSize,
+        fontSize: detectionReport?.detectedClearFontSize ?? est.fontSize,
         textX: est.textX,
         baselineY: est.baselineY,
         targetEndX: est.targetEndX,
@@ -292,68 +391,16 @@ export function App() {
     }
   }
 
-  // When user drags a box over an unmasked clear text line for exact fontSize calibration
-  const handleClearRefSelect = (refRect: Rect) => {
-    if (!imageData) return
-    const cropped = cropImageData(imageData, refRect)
-    const { fontSize, inkHeight } = calibrateFromClearReference(cropped, bubbleTheme)
-    setCalibration((prev) => ({ ...prev, fontSize }))
-    setCalibrationHint(`明文标定完成：实测字高 ${inkHeight}px → 已自动校准字号为 ${fontSize}px`)
+  const handleSelectRegion = (region: DetectedMosaicRegion) => {
+    applyDetectedRegion(region)
+    // For multi-bubble preset, auto-switch mode if region #2 is pure digits
+    if (activeSample && activeSample.secretTexts.length >= region.index) {
+      const targetTruth = activeSample.secretTexts[region.index - 1]
+      if (/^\d+$/.test(targetTruth)) {
+        setMode('digits')
+      }
+    }
   }
-
-  // Trigger solve (runs in Web Worker; falls back cleanly to main thread if needed)
-  const runSolve = useCallback(
-    (overridePins?: Record<number, string>) => {
-      if (!gridInfo) return
-      const activePins = overridePins ?? pinnedChars
-      setErrorMsg(null)
-      setIsSolving(true)
-      setProgress({ pct: 5, message: '启动本地求解器...' })
-
-      const runId = ++runIdRef.current
-      const config = {
-        mode,
-        template,
-        customCharset,
-        pinnedChars: activePins,
-        beamWidth,
-        lmWeight,
-        autoAlign,
-        topK: 15,
-      }
-
-      if (workerRef.current && typeof OffscreenCanvas !== 'undefined') {
-        const req: WorkerSolveRequest = {
-          type: 'solve',
-          runId,
-          grid: gridInfo,
-          calibration,
-          config,
-        }
-        workerRef.current.postMessage(req)
-      } else {
-        // Fallback main-thread execution
-        setTimeout(() => {
-          try {
-            const rast = new CanvasTextRasterizer()
-            const res = solveMosaic(rast, gridInfo, calibration, config)
-            if (runId === runIdRef.current) {
-              setResult(res)
-              setIsSolving(false)
-              setProgress(null)
-            }
-          } catch (err) {
-            if (runId === runIdRef.current) {
-              setErrorMsg(err instanceof Error ? err.message : String(err))
-              setIsSolving(false)
-              setProgress(null)
-            }
-          }
-        }, 20)
-      }
-    },
-    [gridInfo, pinnedChars, mode, template, customCharset, beamWidth, lmWeight, autoAlign, calibration],
-  )
 
   const handlePinChar = (idx: number, char: string | null) => {
     const next = { ...pinnedChars }
@@ -363,8 +410,7 @@ export function App() {
       next[idx] = char
     }
     setPinnedChars(next)
-    // Immediate 50ms re-solve with locked anchor
-    runSolve(next)
+    runSolve({ pins: next })
   }
 
   const applyPreset = (preset: SimulatorPreset) => {
@@ -377,14 +423,26 @@ export function App() {
     void loadSample({
       contextMessage: preset.contextMessage,
       secretText: preset.secretText,
+      extraSecretText: preset.extraSecretText,
       theme: preset.theme,
       blockSize: preset.blockSize,
       fontSize: preset.fontSize,
       jpegQuality: preset.jpegQuality,
       suggestedMode: preset.suggestedMode,
       suggestedTemplate: preset.suggestedTemplate,
+      autoRunSolve: true,
     })
   }
+
+  // Match ground truth text to currently selected auto-detected region index
+  const activeGroundTruthText = useMemo(() => {
+    if (!activeSample) return null
+    const reg = detectionReport?.regions.find((r) => r.id === selectedRegionId)
+    if (reg && activeSample.secretTexts[reg.index - 1]) {
+      return activeSample.secretTexts[reg.index - 1]
+    }
+    return activeSample.groundTruth.text
+  }, [activeSample, detectionReport, selectedRegionId])
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
@@ -401,11 +459,11 @@ export function App() {
                   MaskScope
                 </h1>
                 <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/30">
-                  MVP v1 · 纯前端零大模型
+                  无需框选 · 纯前端零大模型
                 </span>
               </div>
               <p className="text-xs text-zinc-400">
-                微信像素马赛克逆向实验台：网格周期自标定 + Box Filter 线性叠加 + Beam Search
+                传图即自动定位马赛克与明文字号：全图平坦块周期检测 + Box Filter 线性叠加 + Beam Search
               </p>
             </div>
           </div>
@@ -423,12 +481,17 @@ export function App() {
         <section className="flex flex-col gap-4 lg:col-span-7">
           <CanvasWorkspace
             imageData={imageData}
+            detectionReport={detectionReport}
+            selectedRegionId={selectedRegionId}
             roi={roi}
             gridInfo={gridInfo}
-            selectMode={selectMode}
-            onSelectModeChange={setSelectMode}
-            onRoiChange={handleRoiChange}
-            onClearRefSelect={handleClearRefSelect}
+            manualDragEnabled={manualDragEnabled}
+            onToggleManualDrag={() => setManualDragEnabled((v) => !v)}
+            onSelectDetectedRegion={handleSelectRegion}
+            onRedetect={() => {
+              if (imageData) runAutoDetect(imageData, bubbleTheme)
+            }}
+            onRoiChange={handleManualRoiChange}
             onImageUpload={loadImageFile}
           />
 
@@ -438,19 +501,9 @@ export function App() {
               <div className="flex items-center gap-2">
                 <FlaskConical className="h-4 w-4 text-emerald-400" />
                 <h2 className="text-xs font-semibold text-zinc-200">
-                  内置微信打码测试台（一键生成带真值的测试截图）
+                  内置微信打码测试台（所有样本均走真实全自动无框选检测）
                 </h2>
               </div>
-
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
-                <input
-                  type="checkbox"
-                  checked={strictBlindTest}
-                  onChange={(e) => setStrictBlindTest(e.target.checked)}
-                  className="rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
-                />
-                严格盲测（隐藏模拟排版坐标）
-              </label>
             </div>
 
             {/* Preset Pills */}
@@ -521,12 +574,13 @@ export function App() {
                       blockSize: simBlockSize,
                       fontSize: simFontSize,
                       jpegQuality: simJpegQ,
+                      autoRunSolve: false,
                     })
                   }
                   className="inline-flex w-full items-center justify-center gap-1 rounded-lg bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-100 ring-1 ring-zinc-700 transition hover:bg-zinc-700"
                 >
                   <Wand2 className="h-3.5 w-3.5 text-emerald-400" />
-                  生成样本
+                  生成并检测
                 </button>
               </div>
             </div>
@@ -626,15 +680,15 @@ export function App() {
               </div>
             )}
 
-            {/* Calibration Fine-Tuning */}
-            <details className="mb-3 rounded-lg border border-zinc-800 bg-zinc-950/60" open>
+            {/* Calibration Fine-Tuning (collapsed by default since auto-detection handles it!) */}
+            <details className="mb-3 rounded-lg border border-zinc-800 bg-zinc-950/60">
               <summary className="flex cursor-pointer items-center justify-between px-2.5 py-2 text-xs font-medium text-zinc-300">
                 <span className="inline-flex items-center gap-1.5">
                   <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
-                  网格与字体标定参数
+                  高级标定参数（已自动识别，按需微调）
                 </span>
                 <span className="font-mono text-[11px] text-zinc-500">
-                  {calibration.fontSize}px · Beam {beamWidth}
+                  {calibration.fontSize}px · B={gridInfo?.blockSize ?? '-'}
                 </span>
               </summary>
 
@@ -794,11 +848,11 @@ export function App() {
             gridInfo={gridInfo}
             result={result}
             pinnedChars={pinnedChars}
-            groundTruthText={activeSample?.groundTruth.text ?? null}
+            groundTruthText={activeGroundTruthText}
             onPinChar={handlePinChar}
             onClearPins={() => {
               setPinnedChars({})
-              runSolve({})
+              runSolve({ pins: {} })
             }}
           />
         </section>

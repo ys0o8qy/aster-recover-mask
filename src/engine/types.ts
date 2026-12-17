@@ -122,6 +122,8 @@ export interface SimulatorPreset {
   description: string
   contextMessage: string
   secretText: string
+  /** Optional second mosaicked bubble to demonstrate multi-region zero-selection detection */
+  extraSecretText?: string
   suggestedMode: SolverMode
   suggestedTemplate: string
   theme: Exclude<BubbleTheme, 'auto'>
@@ -134,9 +136,11 @@ export interface SimulatedSample {
   width: number
   height: number
   imageData: ImageData
-  /** Ground truth ROI around the mosaicked bubble text */
+  /** Ground truth ROI around the primary mosaicked bubble text */
   roi: Rect
-  /** Ground truth unmasked context text ROI (for optional reference calibration) */
+  /** All ground truth secret texts in top-to-bottom order */
+  secretTexts: string[]
+  /** Ground truth unmasked context text ROI (for reference) */
   contextRoi?: Rect
   /** Exact ground truth parameters */
   groundTruth: {

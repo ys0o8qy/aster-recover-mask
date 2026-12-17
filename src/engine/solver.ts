@@ -567,13 +567,14 @@ export function solveMosaic(
       ? calibration.targetEndX
       : grid.inkBounds.x + grid.inkBounds.w
 
-  // Determine alignment search grid
+  // Determine alignment search grid covering ±ceil(B/2) quantization uncertainty
   const alignOffsets: Array<{ dx: number; dy: number }> = [{ dx: 0, dy: 0 }]
   if (config.autoAlign) {
     alignOffsets.length = 0
-    const maxDx = Math.min(4, Math.ceil(grid.blockSize / 2))
+    const maxDx = Math.min(5, Math.ceil(grid.blockSize / 2))
+    const maxDy = Math.min(5, Math.ceil(grid.blockSize / 2))
     const step = grid.blockSize >= 8 ? 2 : 1
-    for (let dy = -2; dy <= 2; dy += 2) {
+    for (let dy = -maxDy; dy <= maxDy; dy += step) {
       for (let dx = -maxDx; dx <= maxDx; dx += step) {
         alignOffsets.push({ dx, dy })
       }

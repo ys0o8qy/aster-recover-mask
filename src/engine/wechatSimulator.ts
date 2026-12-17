@@ -58,6 +58,20 @@ export const SIMULATOR_PRESETS: SimulatorPreset[] = [
     jpegQuality: 0.95,
   },
   {
+    id: 'multi-bubble-auto',
+    label: '多气泡自动检出 (2处打码)',
+    description: '同一截图中含 2 条不同打码消息 + 1 条明文上下文，验证零框选多目标自动定位与字号标定',
+    contextMessage: '合同金额和登录验证码都发我核对一下',
+    secretText: '合同金额是1000万',
+    extraSecretText: '849206',
+    suggestedMode: 'template',
+    suggestedTemplate: '合同金额是####万',
+    theme: 'wechat-green',
+    blockSize: 8,
+    fontSize: 28,
+    jpegQuality: 0.92,
+  },
+  {
     id: 'wechat-id-dark',
     label: '深色模式微信号 (字母+数字)',
     description: '微信深色模式气泡 + 8px 马赛克，测试字母数字混合还原',
@@ -170,6 +184,7 @@ export function applyBoxMosaic(
 export async function generateWeChatSample(options: {
   contextMessage: string
   secretText: string
+  extraSecretText?: string
   theme: Exclude<BubbleTheme, 'auto'>
   blockSize: number
   fontSize: number
@@ -187,8 +202,9 @@ export async function generateWeChatSample(options: {
   const bubbleColors = THEME_COLORS[options.theme]
   const peerColors = isDark ? THEME_COLORS['wechat-dark-gray'] : THEME_COLORS['wechat-white']
 
+  const hasExtra = Boolean(options.extraSecretText && options.extraSecretText.trim().length > 0)
   const canvasW = 760
-  const canvasH = 310
+  const canvasH = hasExtra ? 408 : 310
   const canvas = document.createElement('canvas')
   canvas.width = canvasW
   canvas.height = canvasH
@@ -274,11 +290,55 @@ export async function generateWeChatSample(options: {
     h: Math.min(bubbleH - 8, Math.round(fontSize * 1.55 + 12)),
   }
 
-  const originX = options.gridOriginX ?? (Math.floor(Math.random() * B))
-  const originY = options.gridOriginY ?? (Math.floor(Math.random() * B))
+  const originX = options.gridOriginX ?? Math.floor(Math.random() * B)
+  const originY = options.gridOriginY ?? Math.floor(Math.random() * B)
+
+  // Optional Bubble 3 (Extra Secret - Right, also mosaicked)
+  let extraRoi: { x: number; y: number; w: number; h: number } | null = null
+  const secretTexts = [options.secretText]
+  if (hasExtra && options.extraSecretText) {
+    const extraText = options.extraSecretText.trim()
+    secretTexts.push(extraText)
+    const row3Y = row2Y + bubbleH + 26
+
+    ctx.fillStyle = '#07C160'
+    drawRoundedRect(ctx, canvasW - 24 - avatarSize, row3Y, avatarSize, avatarSize, 8)
+    ctx.fill()
+    ctx.fillStyle = '#FFFFFF'
+    ctx.font = `600 18px ${fontFamily}`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText('我', canvasW - 24 - avatarSize / 2, row3Y + avatarSize / 2)
+
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'alphabetic'
+    ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`
+    const extraW = ctx.measureText(extraText).width
+    const bubble3W = Math.min(canvasW - 140, Math.ceil(extraW) + padX * 2 + 12)
+    const bubble3X = canvasW - 24 - avatarSize - 14 - bubble3W
+
+    ctx.fillStyle = rgbCss(bubbleColors.bg)
+    drawRoundedRect(ctx, bubble3X, row3Y, bubble3W, bubbleH, 10)
+    ctx.fill()
+
+    const extraAbsX = Math.round(bubble3X + padX + 4)
+    const extraAbsBaseY = Math.round(row3Y + padY + fontSize * 1.05)
+    ctx.fillStyle = rgbCss(bubbleColors.fg)
+    ctx.fillText(extraText, extraAbsX, extraAbsBaseY)
+
+    extraRoi = {
+      x: Math.max(bubble3X + 4, extraAbsX - roiPad),
+      y: Math.max(row3Y + 4, Math.round(extraAbsBaseY - fontSize * 1.15 - 6)),
+      w: Math.min(bubble3W - 8, Math.ceil(extraW) + roiPad * 2 + 4),
+      h: Math.min(bubbleH - 8, Math.round(fontSize * 1.55 + 12)),
+    }
+  }
 
   let imgData = ctx.getImageData(0, 0, canvasW, canvasH)
   applyBoxMosaic(imgData, roi, B, originX, originY)
+  if (extraRoi) {
+    applyBoxMosaic(imgData, extraRoi, B, originX, originY)
+  }
   ctx.putImageData(imgData, 0, 0)
 
   // Optional JPEG compression artifact round-trip
@@ -302,6 +362,7 @@ export async function generateWeChatSample(options: {
     height: canvasH,
     imageData: imgData,
     roi,
+    secretTexts,
     contextRoi: {
       x: bubble1X + padX - 4,
       y: row1Y + 6,

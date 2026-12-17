@@ -380,7 +380,9 @@ export function cropImageData(source: ImageData, rect: Rect): ImageData {
     out.set(source.data.subarray(srcStart, srcStart + w * 4), dstStart)
   }
 
-  return new ImageData(out, w, h)
+  return typeof ImageData !== 'undefined'
+    ? new ImageData(out, w, h)
+    : ({ data: out, width: w, height: h } as ImageData)
 }
 
 /**
@@ -398,9 +400,10 @@ export function estimateTextLayout(grid: GridInfo): {
     14,
     Math.min(48, Math.round(inkBounds.h - blockSize * 0.45)),
   )
-  const textX = Math.round(inkBounds.x + blockSize * 0.25)
-  const baselineY = Math.round(inkBounds.y + inkBounds.h - blockSize * 0.35 - estFontSize * 0.1)
-  const targetEndX = Math.round(inkBounds.x + inkBounds.w - blockSize * 0.25)
+  // True first ink pixel lies in [inkBounds.x, inkBounds.x + B - 1]; midpoint minimizes max error to ±B/2
+  const textX = Math.round(inkBounds.x + blockSize * 0.45)
+  const baselineY = Math.round(inkBounds.y + inkBounds.h - blockSize * 0.45 - estFontSize * 0.08)
+  const targetEndX = Math.round(inkBounds.x + inkBounds.w - blockSize * 0.45)
 
   return { fontSize: estFontSize, textX, baselineY, targetEndX }
 }
