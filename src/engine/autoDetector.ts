@@ -914,17 +914,33 @@ export function autoDetectMosaics(
     cleanedRois.map((v) => v.roi),
   )
 
+  // iOS WeChat cross-bubble geometry prior:
+  // When no unmasked clear text is present, single-line WeChat green bubbles follow a tight
+  // height-to-fontSize ratio (~0.425: e.g. 120px @3x bubble -> 51px fontSize, 115px -> 49px, 68px -> 29px).
+  let iosBubbleFontSize: number | null = null
+  if (clearFontSize === null && greenBubbles.length > 0) {
+    const singleLineHeights = greenBubbles
+      .filter((b) => b.h >= 36 && b.h <= 165 && b.w / Math.max(1, b.h) >= 1.25)
+      .map((b) => b.h + 6) // restore the 3px top+bottom inset trimmed earlier
+      .sort((a, b) => a - b)
+    if (singleLineHeights.length > 0) {
+      const medH = singleLineHeights[Math.floor(singleLineHeights.length / 2)]
+      iosBubbleFontSize = Math.max(16, Math.min(58, Math.round(medH * 0.42)))
+    }
+  }
+
   const regions: DetectedMosaicRegion[] = cleanedRois.map((item, idx) => {
     const est = estimateTextLayout(item.gridInfo)
-    const usedFontSize = clearFontSize ?? est.fontSize
-    const baselineY = clearFontSize
-      ? Math.round(
-          item.gridInfo.inkBounds.y +
-            item.gridInfo.inkBounds.h -
-            item.gridInfo.blockSize * 0.45 -
-            clearFontSize * 0.08,
-        )
-      : est.baselineY
+    const usedFontSize = clearFontSize ?? iosBubbleFontSize ?? est.fontSize
+    const baselineY =
+      clearFontSize !== null || iosBubbleFontSize !== null
+        ? Math.round(
+            item.gridInfo.inkBounds.y +
+              item.gridInfo.inkBounds.h -
+              item.gridInfo.blockSize * 0.45 -
+              usedFontSize * 0.08,
+          )
+        : est.baselineY
 
     return {
       id: `mosaic-${idx + 1}`,

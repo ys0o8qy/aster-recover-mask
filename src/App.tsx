@@ -193,6 +193,7 @@ export function App() {
       const req: WebGpuLlmWorkerRequest = {
         type: 'solve-llm',
         runId,
+        assetBaseUrl: import.meta.env.BASE_URL,
         grid: targetGrid,
         calibration: targetCal,
         contextPrompt: contextHint,
@@ -262,6 +263,7 @@ export function App() {
         const req: WorkerSolveRequest = {
           type: 'solve',
           runId,
+          assetBaseUrl: import.meta.env.BASE_URL,
           grid: targetGrid,
           calibration: targetCal,
           config,

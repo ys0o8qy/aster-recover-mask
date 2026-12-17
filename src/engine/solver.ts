@@ -15,6 +15,7 @@ import {
   pruneTopKCharsCpu,
   type PackedPhaseAtlas,
 } from './webgpuPruner'
+import type { WordLexiconLm } from './wordLexicon'
 import type {
   CharSlotCandidate,
   GridInfo,
@@ -158,6 +159,7 @@ function evaluateExtension(
   offsetX: number,
   lmWeight: number,
   scratchBuf: Float32Array,
+  wordLm?: WordLexiconLm | null,
 ): {
   nextX: number
   newSettledCol: number
@@ -248,7 +250,11 @@ function evaluateExtension(
   }
 
   const lmInc =
-    lmWeight > 0 ? defaultLanguageModel.scoreTransition(state.lastChar, ch) : 0
+    lmWeight > 0
+      ? wordLm
+        ? wordLm.scoreStep(state.text.slice(-3), ch)
+        : defaultLanguageModel.scoreTransition(state.lastChar, ch)
+      : 0
   const lmScore = state.lmScore + lmInc
 
   // Higher score is better: minimize settledDeltaE + partial guidance + overshoot penalty
@@ -301,6 +307,7 @@ function runTemplateBeamSearch(
   startX: number,
   beamWidth: number,
   lmWeight: number,
+  wordLm?: WordLexiconLm | null,
 ): { results: Array<{ text: string; sse: number; lmScore: number; x: number }>; evaluated: number } {
   const { obsCol, e0 } = prepareObservedColumnMajor(grid)
   const { rows, cols, offsetX, blockSize: B } = grid
@@ -340,6 +347,7 @@ function runTemplateBeamSearch(
           offsetX,
           lmWeight,
           scratchBuf,
+          wordLm,
         )
         if (!ev) continue
         nextCandidates.push(materializeNextState(st, ch, ev, scratchBuf, rows))
@@ -376,6 +384,7 @@ function runVariableLengthBeamSearch(
   beamWidth: number,
   lmWeight: number,
   packedForPruning?: PackedPhaseAtlas | null,
+  wordLm?: WordLexiconLm | null,
 ): { results: Array<{ text: string; sse: number; lmScore: number; x: number }>; evaluated: number } {
   const { obsCol, e0 } = prepareObservedColumnMajor(grid)
   const { rows, cols, offsetX, blockSize: B } = grid
@@ -453,6 +462,7 @@ function runVariableLengthBeamSearch(
           offsetX,
           lmWeight,
           scratchBuf,
+          wordLm,
         )
         if (!ev) continue
         if (ev.nextX > maxX) continue
@@ -569,6 +579,7 @@ export function solveMosaic(
   calibration: TextCalibration,
   config: SolverConfig,
   onProgress?: (pct: number, message: string) => void,
+  wordLm?: WordLexiconLm | null,
 ): RecoveryResult {
   const t0 = performance.now()
   let totalEvaluated = 0
@@ -619,63 +630,92 @@ export function solveMosaic(
 
   onProgress?.(10, `正在预渲染 ${uniqueChars.length} 个候选字形模板...`)
 
-  // Cache atlases by dy (horizontal dx only shifts startX, no atlas rebuild needed!)
-  const atlasByDy = new Map<number, GlyphAtlas>()
-  const getAtlas = (dy: number) => {
-    let a = atlasByDy.get(dy)
+  // Cache atlases by (dy, tapU, tapV)
+  const atlasCache = new Map<string, GlyphAtlas>()
+  const getAtlas = (dy: number, tapU = grid.sampleTapU, tapV = grid.sampleTapV) => {
+    const key = `${dy}:${tapU}:${tapV}`
+    let a = atlasCache.get(key)
     if (!a) {
-      a = buildGlyphAtlas(rasterizer, uniqueChars, grid, calibration, dy)
-      atlasByDy.set(dy, a)
+      const g =
+        tapU === grid.sampleTapU && tapV === grid.sampleTapV
+          ? grid
+          : { ...grid, sampleTapU: tapU, sampleTapV: tapV }
+      a = buildGlyphAtlas(rasterizer, uniqueChars, g, calibration, dy)
+      atlasCache.set(key, a)
     }
     return a
   }
 
-  // Stage 1: Coarse alignment search (if autoAlign enabled)
-  let bestAlign = { dx: 0, dy: 0 }
+  // Stage 1: Coarse alignment & point-tap search (if autoAlign enabled)
+  let bestAlign = { dx: 0, dy: 0, tapU: grid.sampleTapU, tapV: grid.sampleTapV }
   if (config.autoAlign && alignOffsets.length > 1) {
     let bestCoarseScore = Infinity
     const coarseBeam = Math.max(12, Math.min(28, Math.floor(config.beamWidth / 2)))
+    // For WeChat point-sampled mosaics, test 3 common sub-block tap coordinates (0.3, 0.5, 0.7)
+    const tapPairs: Array<[number, number]> =
+      grid.samplingMode === 'point'
+        ? [
+            [0.5, 0.5],
+            [0.3, 0.3],
+            [0.7, 0.7],
+          ]
+        : [[grid.sampleTapU, grid.sampleTapV]]
 
-    for (let i = 0; i < alignOffsets.length; i++) {
-      const { dx, dy } = alignOffsets[i]
-      const atlas = getAtlas(dy)
-      const res = slots
-        ? runTemplateBeamSearch(slots, atlas, grid, calibration.textX + dx, coarseBeam, lmWeight)
-        : runVariableLengthBeamSearch(
-            baseCharset,
-            config.pinnedChars,
-            atlas,
-            grid,
-            calibration.textX + dx,
-            targetEndX + dx,
-            coarseBeam,
-            lmWeight,
+    let iter = 0
+    const totalCoarse = tapPairs.length * alignOffsets.length
+    for (const [tapU, tapV] of tapPairs) {
+      for (let i = 0; i < alignOffsets.length; i++) {
+        iter++
+        const { dx, dy } = alignOffsets[i]
+        const atlas = getAtlas(dy, tapU, tapV)
+        const res = slots
+          ? runTemplateBeamSearch(slots, atlas, grid, calibration.textX + dx, coarseBeam, lmWeight, wordLm)
+          : runVariableLengthBeamSearch(
+              baseCharset,
+              config.pinnedChars,
+              atlas,
+              grid,
+              calibration.textX + dx,
+              targetEndX + dx,
+              coarseBeam,
+              lmWeight,
+              null,
+              wordLm,
+            )
+        totalEvaluated += res.evaluated
+
+        const top = res.results[0]
+        if (top && top.sse < bestCoarseScore) {
+          bestCoarseScore = top.sse
+          bestAlign = { dx, dy, tapU, tapV }
+        }
+        if (iter % 5 === 0) {
+          onProgress?.(
+            15 + Math.round((iter / totalCoarse) * 35),
+            `自动对齐相位与采样点 (${iter}/${totalCoarse})...`,
           )
-      totalEvaluated += res.evaluated
-
-      const top = res.results[0]
-      if (top && top.sse < bestCoarseScore) {
-        bestCoarseScore = top.sse
-        bestAlign = { dx, dy }
-      }
-      if (i % 4 === 0) {
-        onProgress?.(15 + Math.round((i / alignOffsets.length) * 35), `自动对齐相位 (${i + 1}/${alignOffsets.length})...`)
+        }
       }
     }
   }
+
+  const effectiveGrid: GridInfo =
+    bestAlign.tapU === grid.sampleTapU && bestAlign.tapV === grid.sampleTapV
+      ? grid
+      : { ...grid, sampleTapU: bestAlign.tapU, sampleTapV: bestAlign.tapV }
 
   // Stage 2: Fine search around bestAlign (1px refinement when autoAlign is on)
   const fineOffsets = config.autoAlign
     ? [
         bestAlign,
-        { dx: bestAlign.dx - 1, dy: bestAlign.dy },
-        { dx: bestAlign.dx + 1, dy: bestAlign.dy },
-        { dx: bestAlign.dx, dy: bestAlign.dy - 1 },
-        { dx: bestAlign.dx, dy: bestAlign.dy + 1 },
+        { ...bestAlign, dx: bestAlign.dx - 1 },
+        { ...bestAlign, dx: bestAlign.dx + 1 },
+        { ...bestAlign, dy: bestAlign.dy - 1 },
+        { ...bestAlign, dy: bestAlign.dy + 1 },
       ]
-    : [{ dx: 0, dy: 0 }]
+    : [{ dx: 0, dy: 0, tapU: grid.sampleTapU, tapV: grid.sampleTapV }]
 
-  onProgress?.(55, '正在执行线性叠加 Beam Search 求解...')
+  onProgress?.(55, '正在执行词级格点 Beam Search 求解...')
 
   const rawPool = new Map<
     string,
@@ -683,19 +723,21 @@ export function solveMosaic(
   >()
 
   for (let i = 0; i < fineOffsets.length; i++) {
-    const { dx, dy } = fineOffsets[i]
-    const atlas = getAtlas(dy)
+    const { dx, dy, tapU, tapV } = fineOffsets[i]
+    const atlas = getAtlas(dy, tapU, tapV)
     const res = slots
-      ? runTemplateBeamSearch(slots, atlas, grid, calibration.textX + dx, config.beamWidth, lmWeight)
+      ? runTemplateBeamSearch(slots, atlas, effectiveGrid, calibration.textX + dx, config.beamWidth, lmWeight, wordLm)
       : runVariableLengthBeamSearch(
           baseCharset,
           config.pinnedChars,
           atlas,
-          grid,
+          effectiveGrid,
           calibration.textX + dx,
           targetEndX + dx,
           config.beamWidth,
           lmWeight,
+          null,
+          wordLm,
         )
     totalEvaluated += res.evaluated
 
@@ -714,8 +756,8 @@ export function solveMosaic(
     onProgress?.(60 + Math.round(((i + 1) / fineOffsets.length) * 25), '正在精排高置信候选...')
   }
 
-  // Stage 3: Exact full-string Canvas re-render verification (zero approximation error!)
-  onProgress?.(88, '正在进行整句物理重渲染验证与残差计算...')
+  // Stage 3: Exact full-string re-render verification (zero approximation error!)
+  onProgress?.(88, '正在进行整句物理重渲染验证...')
   const poolList = Array.from(rawPool.values())
     .sort(
       (a, b) =>
@@ -727,14 +769,18 @@ export function solveMosaic(
     const { simGrid, renderedWidth, charSpans } = renderFullStringToGrid(
       rasterizer,
       item.text,
-      grid,
+      effectiveGrid,
       calibration,
       item.dx,
       item.dy,
     )
-    const { sse, rmse, similarity } = compareGrids(grid.inkGrid, simGrid)
+    const { sse, rmse, similarity } = compareGrids(effectiveGrid.inkGrid, simGrid)
     const lmScore =
-      lmWeight > 0 ? defaultLanguageModel.scoreSequence(item.text) : 0
+      lmWeight > 0
+        ? wordLm
+          ? wordLm.scoreSequence(item.text)
+          : defaultLanguageModel.scoreSequence(item.text)
+        : 0
     const totalScore = -sse + lmWeight * 0.045 * lmScore
 
     return {
@@ -763,7 +809,7 @@ export function solveMosaic(
         slots,
         baseCharset,
         rasterizer,
-        grid,
+        effectiveGrid,
         calibration,
         winner.alignDx,
         winner.alignDy,

@@ -8,12 +8,14 @@ import {
   type PreTrainedTokenizer,
   type Tensor,
 } from '@huggingface/transformers'
+import { BakedPingFangRasterizer, parseBakedPingFang } from './bakedPingFang'
 import { CHINESE_3500_MODE_CHARS } from './charsetAndLm'
 import {
   buildGlyphAtlas,
   CanvasTextRasterizer,
   renderFullStringToGrid,
   type GlyphAtlas,
+  type TextRasterizer,
 } from './glyphAtlas'
 import { compareGrids } from './solver'
 import type {
@@ -43,6 +45,7 @@ export type WebGpuLlmWorkerRequest =
   | {
       type: 'solve-llm'
       runId: number
+      assetBaseUrl: string
       grid: GridInfo
       calibration: TextCalibration
       contextPrompt: string
@@ -99,20 +102,40 @@ let tokenTextCache: string[] = []
 let singleCharToTokenId = new Map<string, number>()
 let eosTokenId = 151645
 
-let rasterizer: CanvasTextRasterizer | null = null
+let rasterizer: TextRasterizer | null = null
+let pingFangLoaded = false
 let cachedAtlasKey = ''
 let cachedAtlas: GlyphAtlas | null = null
 let cachedPacked: PackedPhaseAtlas | null = null
 
-function getRasterizer(): CanvasTextRasterizer {
+async function getRasterizer(assetBaseUrl: string): Promise<TextRasterizer> {
+  if (!pingFangLoaded) {
+    pingFangLoaded = true
+    const fallback = typeof OffscreenCanvas !== 'undefined' ? new CanvasTextRasterizer() : null
+    rasterizer = fallback
+    try {
+      const base = assetBaseUrl.endsWith('/') ? assetBaseUrl : `${assetBaseUrl}/`
+      const res = await fetch(`${base}assets/pingfang-glyphs.bin`)
+      if (res.ok) {
+        const baked = parseBakedPingFang(await res.arrayBuffer())
+        rasterizer = new BakedPingFangRasterizer(baked, fallback)
+      }
+    } catch {
+      // keep Canvas fallback
+    }
+  }
   if (!rasterizer) rasterizer = new CanvasTextRasterizer()
   return rasterizer
 }
 
-function getOrBuildAtlas3500(grid: GridInfo, cal: TextCalibration): {
+async function getOrBuildAtlas3500(
+  grid: GridInfo,
+  cal: TextCalibration,
+  assetBaseUrl: string,
+): Promise<{
   atlas: GlyphAtlas
   packed: PackedPhaseAtlas
-} {
+}> {
   const key = [
     cal.fontFamily,
     cal.fontSize,
@@ -129,8 +152,9 @@ function getOrBuildAtlas3500(grid: GridInfo, cal: TextCalibration): {
     return { atlas: cachedAtlas, packed: cachedPacked }
   }
 
+  const rast = await getRasterizer(assetBaseUrl)
   const chars = Array.from(CHINESE_3500_MODE_CHARS)
-  const atlas = buildGlyphAtlas(getRasterizer(), chars, grid, cal, 0)
+  const atlas = buildGlyphAtlas(rast, chars, grid, cal, 0)
   const packed = packAtlasForGpu(atlas, chars)
   cachedAtlasKey = key
   cachedAtlas = atlas
@@ -578,7 +602,7 @@ async function handleSolveLlm(
       message: '正在预渲染 3,755 国标常用字形图集...',
     } satisfies WebGpuLlmWorkerResponse)
 
-    const { atlas, packed } = getOrBuildAtlas3500(grid, calibration)
+    const { atlas, packed } = await getOrBuildAtlas3500(grid, calibration, req.assetBaseUrl || '/')
     const obsCol = toObsCol(grid)
     const targetEndX =
       calibration.targetEndX > calibration.textX + 4
@@ -667,7 +691,7 @@ async function handleSolveLlm(
       if (decoded.length > 0) uniqueTexts.add(decoded)
     }
 
-    const rast = getRasterizer()
+    const rast = await getRasterizer(req.assetBaseUrl || '/')
     const verified: RecoveryCandidate[] = Array.from(uniqueTexts).map((text, idx) => {
       const { simGrid, renderedWidth, charSpans } = renderFullStringToGrid(
         rast,
