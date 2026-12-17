@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Brain,
   Cpu,
+  Download,
   FlaskConical,
   Play,
   RotateCcw,
   ShieldAlert,
   SlidersHorizontal,
   Wand2,
+  Zap,
 } from 'lucide-react'
 import { CanvasWorkspace } from './components/CanvasWorkspace'
 import { ResultPanel } from './components/ResultPanel'
@@ -25,6 +28,7 @@ import { solveMosaic } from './engine/solver'
 import type { WorkerResponse, WorkerSolveRequest } from './engine/solver.worker'
 import type {
   BubbleTheme,
+  ChineseDictSize,
   GridInfo,
   MosaicSamplingMode,
   RecoveryResult,
@@ -34,6 +38,12 @@ import type {
   SolverMode,
   TextCalibration,
 } from './engine/types'
+import type {
+  WebGpuLlmModelId,
+  WebGpuLlmWorkerRequest,
+  WebGpuLlmWorkerResponse,
+} from './engine/webgpuLlm.worker'
+import { checkWebGpuSupport, type WebGpuCapabilities } from './engine/webgpuPruner'
 import {
   DEFAULT_WECHAT_FONT,
   generateWeChatSample,
@@ -84,10 +94,28 @@ export function App() {
   const [mode, setMode] = useState<SolverMode>(SIMULATOR_PRESETS[0].suggestedMode)
   const [template, setTemplate] = useState(SIMULATOR_PRESETS[0].suggestedTemplate)
   const [customCharset, setCustomCharset] = useState('')
+  const [chineseDictSize, setChineseDictSize] = useState<ChineseDictSize>('full-3755')
   const [beamWidth, setBeamWidth] = useState(48)
   const [lmWeight, setLmWeight] = useState(0.35)
   const [autoAlign, setAutoAlign] = useState(true)
   const [pinnedChars, setPinnedChars] = useState<Record<number, string>>({})
+
+  // WebGPU & Local LLM Constrained Decoding state
+  const [gpuCaps, setGpuCaps] = useState<WebGpuCapabilities | null>(null)
+  const [llmModelId, setLlmModelId] = useState<WebGpuLlmModelId>(
+    'onnx-community/Qwen2.5-0.5B-Instruct',
+  )
+  const [useHfMirror, setUseHfMirror] = useState(true)
+  const [llmContextPrompt, setLlmContextPrompt] = useState('')
+  const [llmVisWeight, setLlmVisWeight] = useState(9.0)
+  const [llmNumBeams, setLlmNumBeams] = useState(4)
+  const [llmStatus, setLlmStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
+  const [llmLoadInfo, setLlmLoadInfo] = useState<{
+    status: string
+    file?: string
+    progress?: number
+  } | null>(null)
+  const [llmDeviceLabel, setLlmDeviceLabel] = useState<string | null>(null)
 
   // Execution state
   const [isSolving, setIsSolving] = useState(false)
@@ -97,7 +125,71 @@ export function App() {
   const [calibrationHint, setCalibrationHint] = useState<string | null>(null)
 
   const workerRef = useRef<Worker | null>(null)
+  const llmWorkerRef = useRef<Worker | null>(null)
   const runIdRef = useRef(0)
+
+  // Probe browser WebGPU support on mount
+  useEffect(() => {
+    void checkWebGpuSupport().then(setGpuCaps)
+    return () => {
+      llmWorkerRef.current?.terminate()
+      llmWorkerRef.current = null
+    }
+  }, [])
+
+  // Lazily create WebGPU LLM worker only when the user chooses to load a local model
+  const ensureLlmWorker = useCallback(() => {
+    if (llmWorkerRef.current) return llmWorkerRef.current
+    const worker = new Worker(new URL('./engine/webgpuLlm.worker.ts', import.meta.url), {
+      type: 'module',
+    })
+    worker.onmessage = (ev: MessageEvent<WebGpuLlmWorkerResponse>) => {
+      const msg = ev.data
+      if (msg.type === 'model-progress') {
+        setLlmLoadInfo({
+          status: msg.status,
+          file: msg.file,
+          progress: msg.progress,
+        })
+      } else if (msg.type === 'model-ready') {
+        setLlmStatus('ready')
+        setLlmLoadInfo(null)
+        setLlmDeviceLabel(`${msg.device.toUpperCase()} · ${msg.dtype}`)
+      } else if (msg.type === 'model-error') {
+        setLlmStatus('error')
+        setLlmLoadInfo(null)
+        setErrorMsg(`本地模型加载失败：${msg.error}`)
+      } else if (msg.type === 'solve-progress') {
+        if (msg.runId !== runIdRef.current) return
+        setProgress({ pct: msg.pct, message: msg.message })
+      } else if (msg.type === 'solve-result') {
+        if (msg.runId !== runIdRef.current) return
+        setResult(msg.result)
+        setIsSolving(false)
+        setProgress(null)
+      } else if (msg.type === 'solve-error') {
+        if (msg.runId !== runIdRef.current) return
+        setErrorMsg(msg.error)
+        setIsSolving(false)
+        setProgress(null)
+      }
+    }
+    llmWorkerRef.current = worker
+    return worker
+  }, [])
+
+  const handleLoadLocalLlm = useCallback(() => {
+    setErrorMsg(null)
+    setLlmStatus('loading')
+    setLlmLoadInfo({ status: '正在初始化 WebGPU 推理工作线程...', progress: 1 })
+    const worker = ensureLlmWorker()
+    const req: WebGpuLlmWorkerRequest = {
+      type: 'load-model',
+      modelId: llmModelId,
+      useMirror: useHfMirror,
+    }
+    worker.postMessage(req)
+  }, [ensureLlmWorker, llmModelId, useHfMirror])
 
   // Initialize Web Worker
   useEffect(() => {
@@ -204,10 +296,35 @@ export function App() {
       setProgress({ pct: 5, message: '启动本地求解器...' })
 
       const runId = ++runIdRef.current
+
+      // Route to WebGPU Local LLM Constrained Decoder when in 'webgpu-llm' mode
+      if (activeMode === 'webgpu-llm') {
+        if (llmStatus !== 'ready' || !llmWorkerRef.current) {
+          setErrorMsg('请先点击上方“加载本地 WebGPU 模型”完成初始化（下载后永久缓存在浏览器本地）。')
+          setIsSolving(false)
+          setProgress(null)
+          return
+        }
+        const req: WebGpuLlmWorkerRequest = {
+          type: 'solve-llm',
+          runId,
+          grid: targetGrid,
+          calibration: targetCal,
+          contextPrompt: llmContextPrompt,
+          pinnedChars: activePins,
+          numBeams: llmNumBeams,
+          visWeight: llmVisWeight,
+          topK: 10,
+        }
+        llmWorkerRef.current.postMessage(req)
+        return
+      }
+
       const config = {
         mode: activeMode,
         template: activeTemplate,
         customCharset,
+        chineseDictSize,
         pinnedChars: activePins,
         beamWidth,
         lmWeight,
@@ -244,7 +361,22 @@ export function App() {
         }, 20)
       }
     },
-    [gridInfo, calibration, pinnedChars, mode, template, customCharset, beamWidth, lmWeight, autoAlign],
+    [
+      gridInfo,
+      calibration,
+      pinnedChars,
+      mode,
+      template,
+      customCharset,
+      chineseDictSize,
+      beamWidth,
+      lmWeight,
+      autoAlign,
+      llmStatus,
+      llmContextPrompt,
+      llmNumBeams,
+      llmVisWeight,
+    ],
   )
 
   // Load a simulator sample — ALWAYS uses true zero-selection autoDetectMosaics!
@@ -636,22 +768,25 @@ export function App() {
           {/* Solver Controls Card */}
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5">
             {/* Mode Tabs */}
-            <div className="mb-3 grid grid-cols-4 gap-1 rounded-lg bg-zinc-950 p-1">
+            <div className="mb-3 grid grid-cols-5 gap-1 rounded-lg bg-zinc-950 p-1">
               {(
                 [
                   { id: 'template', label: '模板填空' },
                   { id: 'digits', label: '纯数字' },
                   { id: 'alphanumeric', label: '字母数字' },
-                  { id: 'chinese', label: '中文短句' },
+                  { id: 'chinese', label: '中文3755' },
+                  { id: 'webgpu-llm', label: 'WebGPU AI' },
                 ] as const
               ).map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => setMode(tab.id)}
-                  className={`rounded-md py-1.5 text-xs font-medium transition ${
+                  className={`rounded-md py-1.5 text-[11px] font-medium transition ${
                     mode === tab.id
-                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                      ? tab.id === 'webgpu-llm'
+                        ? 'bg-violet-500/20 text-violet-200 ring-1 ring-violet-500/40'
+                        : 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
                       : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
@@ -679,20 +814,184 @@ export function App() {
             )}
 
             {mode === 'chinese' && (
-              <div className="mb-3 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 text-[11px] text-zinc-400">
-                <div className="flex items-center justify-between">
-                  <span>内置二元词频模型权重（防碰撞）</span>
-                  <span className="font-mono text-emerald-300">{lmWeight.toFixed(2)}</span>
+              <div className="mb-3 space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 text-[11px] text-zinc-400">
+                <div className="flex items-center justify-between gap-2">
+                  <span>汉字候选库（预剪枝加速）</span>
+                  <div className="flex rounded-md bg-zinc-900 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setChineseDictSize('fast-650')}
+                      className={`rounded px-2 py-0.5 text-[10px] transition ${
+                        chineseDictSize === 'fast-650'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      高频 650 字
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChineseDictSize('full-3755')}
+                      className={`rounded px-2 py-0.5 text-[10px] transition ${
+                        chineseDictSize === 'full-3755'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      国标全量 3755 字
+                    </button>
+                  </div>
                 </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={lmWeight}
-                  onChange={(e) => setLmWeight(Number(e.target.value))}
-                  className="mt-1 w-full accent-emerald-500"
-                />
+                <div>
+                  <div className="flex items-center justify-between">
+                    <span>内置二元词频权重（防碰撞）</span>
+                    <span className="font-mono text-emerald-300">{lmWeight.toFixed(2)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={lmWeight}
+                    onChange={(e) => setLmWeight(Number(e.target.value))}
+                    className="mt-1 w-full accent-emerald-500"
+                  />
+                </div>
+              </div>
+            )}
+
+            {mode === 'webgpu-llm' && (
+              <div className="mb-3 space-y-2.5 rounded-lg border border-violet-500/30 bg-violet-950/15 p-2.5 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-violet-200">
+                    <Brain className="h-3.5 w-3.5 text-violet-400" />
+                    WebGPU 本地小模型受约束解码
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                      gpuCaps?.supported
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    <Zap className="h-2.5 w-2.5" />
+                    {gpuCaps
+                      ? gpuCaps.supported
+                        ? `WebGPU${gpuCaps.hasF16 ? '·FP16' : ''} 就绪`
+                        : '无 WebGPU (将回退 WASM)'
+                      : '检测 GPU...'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-12 gap-2">
+                  <div className="col-span-7">
+                    <label className="text-zinc-400">本地模型（按需下载并缓存浏览器）</label>
+                    <select
+                      value={llmModelId}
+                      disabled={llmStatus === 'loading'}
+                      onChange={(e) => {
+                        setLlmModelId(e.target.value as WebGpuLlmModelId)
+                        setLlmStatus('idle')
+                      }}
+                      className="mt-0.5 w-full rounded border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-zinc-100"
+                    >
+                      <option value="onnx-community/Qwen2.5-0.5B-Instruct">
+                        Qwen2.5-0.5B (约350MB·极速)
+                      </option>
+                      <option value="onnx-community/Qwen2.5-1.5B-Instruct">
+                        Qwen2.5-1.5B (约950MB·更强语义)
+                      </option>
+                    </select>
+                  </div>
+
+                  <div className="col-span-5 flex flex-col justify-end">
+                    <button
+                      type="button"
+                      disabled={llmStatus === 'loading'}
+                      onClick={handleLoadLocalLlm}
+                      className={`inline-flex w-full items-center justify-center gap-1 rounded-lg px-2 py-1.5 font-medium transition ${
+                        llmStatus === 'ready'
+                          ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-500/40'
+                          : 'bg-violet-500 text-zinc-950 hover:bg-violet-400 disabled:opacity-50'
+                      }`}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {llmStatus === 'ready'
+                        ? `已就绪 (${llmDeviceLabel})`
+                        : llmStatus === 'loading'
+                          ? '加载中...'
+                          : '加载本地模型'}
+                    </button>
+                  </div>
+                </div>
+
+                {llmStatus === 'loading' && llmLoadInfo && (
+                  <div className="space-y-1 rounded bg-zinc-950/80 p-2">
+                    <div className="flex items-center justify-between text-[10px] text-zinc-300">
+                      <span className="truncate">{llmLoadInfo.file ?? llmLoadInfo.status}</span>
+                      {typeof llmLoadInfo.progress === 'number' && (
+                        <span className="font-mono text-violet-300">
+                          {Math.round(llmLoadInfo.progress)}%
+                        </span>
+                      )}
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                      <div
+                        className="h-full rounded-full bg-violet-400 transition-all duration-150"
+                        style={{ width: `${Math.min(100, llmLoadInfo.progress ?? 5)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="text-zinc-400">上下文线索（可选，大幅提升专业长文语义命中）</label>
+                  <input
+                    type="text"
+                    value={llmContextPrompt}
+                    onChange={(e) => setLlmContextPrompt(e.target.value)}
+                    placeholder="例：正在讨论相机端到端虚化与深度图预测网络..."
+                    className="mt-0.5 w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none focus:border-violet-400"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-400">
+                  <label className="inline-flex cursor-pointer items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={useHfMirror}
+                      onChange={(e) => setUseHfMirror(e.target.checked)}
+                      className="accent-violet-500"
+                    />
+                    使用国内镜像 (hf-mirror)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <span>
+                      物理约束 {llmVisWeight.toFixed(0)}
+                      <input
+                        type="range"
+                        min={2}
+                        max={20}
+                        step={1}
+                        value={llmVisWeight}
+                        onChange={(e) => setLlmVisWeight(Number(e.target.value))}
+                        className="ml-1 w-14 align-middle accent-violet-500"
+                      />
+                    </span>
+                    <span>
+                      Beam
+                      <select
+                        value={llmNumBeams}
+                        onChange={(e) => setLlmNumBeams(Number(e.target.value))}
+                        className="ml-1 rounded border border-zinc-800 bg-zinc-950 px-1 py-0.5 font-mono text-zinc-200"
+                      >
+                        <option value={2}>2</option>
+                        <option value={4}>4</option>
+                        <option value={6}>6</option>
+                      </select>
+                    </span>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -854,12 +1153,20 @@ export function App() {
             {/* Primary Solve Button */}
             <button
               type="button"
-              disabled={isSolving || !gridInfo}
+              disabled={isSolving || !gridInfo || (mode === 'webgpu-llm' && llmStatus !== 'ready')}
               onClick={() => runSolve()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+              className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                mode === 'webgpu-llm'
+                  ? 'bg-violet-400 shadow-violet-500/20 hover:bg-violet-300'
+                  : 'bg-emerald-500 shadow-emerald-500/20 hover:bg-emerald-400'
+              }`}
             >
               <Play className="h-4 w-4 fill-current" />
-              {isSolving ? progress?.message ?? '求解中...' : '开始本地还原（零大模型）'}
+              {isSolving
+                ? progress?.message ?? '求解中...'
+                : mode === 'webgpu-llm'
+                  ? '开始 WebGPU 受约束解码'
+                  : '开始本地还原（零大模型）'}
             </button>
 
             {isSolving && progress && (

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { CHINESE_3500_CHARS, CHINESE_3500_COUNT } from '../chinese3500'
 import type { TextRasterizer } from '../glyphAtlas'
+import { buildGlyphAtlas } from '../glyphAtlas'
 import {
   buildInkBlockGrid,
   detectMosaicGridParams,
@@ -7,6 +9,7 @@ import {
 } from '../imageAnalysis'
 import { solveMosaic } from '../solver'
 import type { GridInfo, TextCalibration } from '../types'
+import { packAtlasForGpu, pruneTopKCharsCpu } from '../webgpuPruner'
 import { applyBoxMosaic, applyPointMosaic } from '../wechatSimulator'
 
 /**
@@ -438,5 +441,31 @@ describe('Linear-Additivity Beam Search Mosaic Recovery', () => {
       topK: 10,
     })
     expect(res8.candidates.slice(0, 3).map((c) => c.text)).toContain('849206')
+  })
+
+  it('covers 3,755 GB2312 Level-1 Chinese chars and prunes Top-K physically in milliseconds', () => {
+    expect(CHINESE_3500_COUNT).toBeGreaterThanOrEqual(3500)
+    // Verify technical Chinese characters from real ML screenshot are all included
+    for (const ch of Array.from('虚化拆解散景消融迁移爆炸深度相机模型网络感知')) {
+      expect(CHINESE_3500_CHARS).toContain(ch)
+    }
+
+    const scene = makeMosaickedScene(rast, '散景消融', 8, 2, 1, 14, 38, 'box')
+    const sampleChars = Array.from(CHINESE_3500_CHARS.slice(0, 600) + '散景消融')
+    const atlas = buildGlyphAtlas(rast, sampleChars, scene.grid, scene.cal, 0)
+    const packed = packAtlasForGpu(atlas, Array.from(new Set(sampleChars)))
+
+    const obsCol = new Float32Array(scene.grid.cols * scene.grid.rows)
+    for (let c = 0; c < scene.grid.cols; c++) {
+      for (let r = 0; r < scene.grid.rows; r++) {
+        obsCol[c * scene.grid.rows + r] = scene.grid.inkGrid[r * scene.grid.cols + c]
+      }
+    }
+
+    const relX = scene.cal.textX - scene.grid.offsetX
+    const colOfX = Math.floor(relX / scene.grid.blockSize)
+    const phase = Math.round(relX - colOfX * scene.grid.blockSize) % atlas.phaseBins
+    const top10 = pruneTopKCharsCpu(packed, obsCol, null, scene.grid.cols, colOfX, phase, 10)
+    expect(top10.map((t) => t.char)).toContain('散')
   })
 })

@@ -1,4 +1,5 @@
-import type { SolverMode } from './types'
+import { CHINESE_3500_CHARS } from './chinese3500'
+import type { ChineseDictSize, SolverMode } from './types'
 
 export const DIGITS_CHARS = '0123456789'
 export const MONEY_CHARS = '0123456789.,万亿元块%:- '
@@ -14,9 +15,22 @@ export const ALPHANUM_CHARS =
 export const COMMON_CHINESE_CHARS =
   '的一是不了在人有我他这个们中来上大为和国地到以说时要就出会可也你对生能而子那得于着下自之年过发后作里用道行所然家种事成方多经么去法学如都同现当没动面起看定天分还进好小部其些主样理心她本前开但因只从想实日军者意无力它与长把机十民第公此已工使情明性知全三又关点正业外将两高间由问很最重并物手应战向头文体政美相见被利什二等产或新己制身果加西斯月话合回特代内信表化老给世位次度门任常先海通教儿原东声提立及比员解水名真论处走义各入几口认条平系气题活尔更别打女变四神总何电数安少报才结反受目太量再感建务做接必场件计管期市直德资命山金指克许统区保至队形社便空决治展马科司五基眼书非则听白却界达光放强即像难且权思王象完设式色路记南品住告类求据程北边死张该交规万取拉格望觉术领共确传师观清今切院让识候带导争运笑飞风步改收根干造言联持组每济车亲极林服快办议往元英士证近失转夫令准布始怎呢存未远叫台单影具罗字爱击流备兵连调深商算质团红集百需价花党华城石级整乐浪京选写低号钱满约客谈买卖票合同额款付账卡码验证密微聊群发消息图截图屏晚早午周点钟分秒半约饭吃喝玩睡班司项目报价预算确认收到谢拜托烦请帮忙急待复回复查核审改删加减乘除零壹贰叁肆伍陆柒捌玖拾佰仟亿千百块毛角折税费率息贷借还欠赚亏涨跌股票基金币货单订物流递址省市区县街楼室层栋户姓氏联系电话邮寄箱账号名登注册录绑解冻封禁风险安全隐私保护打码糊还原测试演示效果'
 
-// Deduplicated Chinese + digits + common chat punctuation
+// Deduplicated compact Chinese (~650 chars) + digits + common chat punctuation
 export const CHINESE_MODE_CHARS = Array.from(
   new Set((DIGITS_CHARS + '，。？！：；、,.?!:;- ' + COMMON_CHINESE_CHARS).split('')),
+).join('')
+
+// Full GB2312 Level-1 (3,755 Chinese chars) + digits + English + common chat punctuation
+export const CHINESE_3500_MODE_CHARS = Array.from(
+  new Set(
+    (
+      DIGITS_CHARS +
+      '，。？！：；、,.?!:;- ' +
+      LOWER_CHARS +
+      UPPER_CHARS +
+      CHINESE_3500_CHARS
+    ).split(''),
+  ),
 ).join('')
 
 /**
@@ -47,11 +61,11 @@ export class CompactLanguageModel {
   private defaultBiLogP = -4.5
 
   constructor() {
-    // 1. Unigram log-probs from frequency order
-    const chars = Array.from(new Set(COMMON_CHINESE_CHARS.split('')))
+    // 1. Unigram log-probs from frequency order across full 3,755 GB2312 Level-1 table
+    const chars = Array.from(new Set(CHINESE_3500_CHARS.split('')))
     const n = chars.length
     for (let i = 0; i < n; i++) {
-      // Zipf-like smooth log probability in [-3.0, -7.5]
+      // Zipf-like smooth log probability in [-2.8, -9.8]
       const rank = i + 1
       this.unigramLogP.set(chars[i], -2.8 - 0.85 * Math.log(rank))
     }
@@ -124,7 +138,11 @@ export class CompactLanguageModel {
 
 export const defaultLanguageModel = new CompactLanguageModel()
 
-export function getCharsetForMode(mode: SolverMode, customCharset?: string): string[] {
+export function getCharsetForMode(
+  mode: SolverMode,
+  customCharset?: string,
+  chineseDictSize: ChineseDictSize = 'fast-650',
+): string[] {
   const raw =
     customCharset && customCharset.trim().length > 0
       ? customCharset
@@ -132,8 +150,10 @@ export function getCharsetForMode(mode: SolverMode, customCharset?: string): str
         ? DIGITS_CHARS
         : mode === 'alphanumeric'
           ? ALPHANUM_CHARS
-          : mode === 'chinese'
-            ? CHINESE_MODE_CHARS
+          : mode === 'chinese' || mode === 'webgpu-llm'
+            ? chineseDictSize === 'full-3755'
+              ? CHINESE_3500_MODE_CHARS
+              : CHINESE_MODE_CHARS
             : ALPHANUM_CHARS
 
   return Array.from(new Set(Array.from(raw)))

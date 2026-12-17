@@ -14,6 +14,9 @@ export type SolverMode =
   | 'digits'
   | 'alphanumeric'
   | 'chinese'
+  | 'webgpu-llm'
+
+export type ChineseDictSize = 'fast-650' | 'full-3755'
 
 export interface Rect {
   x: number
@@ -76,11 +79,13 @@ export interface SolverConfig {
   template: string
   /** Custom charset override (optional) */
   customCharset?: string
+  /** Chinese dictionary tier: fast-650 or full-3755 (GB2312 Level-1) */
+  chineseDictSize?: ChineseDictSize
   /** Pinned character overrides by index (0-based) for interactive human-in-the-loop locking */
   pinnedChars: Record<number, string>
   /** Beam width for search */
   beamWidth: number
-  /** Language model weight (used in Chinese mode) */
+  /** Language model weight (used in Chinese & WebGPU LLM modes) */
   lmWeight: number
   /** Whether to sweep small (dx, dy) sub-block alignment offsets automatically */
   autoAlign: boolean
