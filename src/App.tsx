@@ -1,0 +1,810 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Cpu,
+  FlaskConical,
+  Play,
+  RotateCcw,
+  ShieldAlert,
+  SlidersHorizontal,
+  Wand2,
+} from 'lucide-react'
+import { CanvasWorkspace } from './components/CanvasWorkspace'
+import { ResultPanel } from './components/ResultPanel'
+import { CanvasTextRasterizer } from './engine/glyphAtlas'
+import {
+  analyzeMosaicRoi,
+  calibrateFromClearReference,
+  cropImageData,
+  estimateTextLayout,
+} from './engine/imageAnalysis'
+import { solveMosaic } from './engine/solver'
+import type { WorkerResponse, WorkerSolveRequest } from './engine/solver.worker'
+import type {
+  BubbleTheme,
+  GridInfo,
+  RecoveryResult,
+  Rect,
+  SimulatedSample,
+  SimulatorPreset,
+  SolverMode,
+  TextCalibration,
+} from './engine/types'
+import {
+  DEFAULT_WECHAT_FONT,
+  generateWeChatSample,
+  SIMULATOR_PRESETS,
+} from './engine/wechatSimulator'
+
+export function App() {
+  // Image & ROI state
+  const [imageData, setImageData] = useState<ImageData | null>(null)
+  const [roi, setRoi] = useState<Rect | null>(null)
+  const [selectMode, setSelectMode] = useState<'mosaic' | 'clear-ref'>('mosaic')
+  const [activeSample, setActiveSample] = useState<SimulatedSample | null>(null)
+
+  // Simulator controls
+  const [simText, setSimText] = useState(SIMULATOR_PRESETS[0].secretText)
+  const [simContext, setSimContext] = useState(SIMULATOR_PRESETS[0].contextMessage)
+  const [simTheme, setSimTheme] = useState<Exclude<BubbleTheme, 'auto'>>(
+    SIMULATOR_PRESETS[0].theme,
+  )
+  const [simBlockSize, setSimBlockSize] = useState(SIMULATOR_PRESETS[0].blockSize)
+  const [simFontSize, setSimFontSize] = useState(SIMULATOR_PRESETS[0].fontSize)
+  const [simJpegQ, setSimJpegQ] = useState(SIMULATOR_PRESETS[0].jpegQuality)
+  const [strictBlindTest, setStrictBlindTest] = useState(false)
+
+  // Analysis & manual grid overrides
+  const [bubbleTheme, setBubbleTheme] = useState<BubbleTheme>('auto')
+  const [manualGrid, setManualGrid] = useState<{
+    blockSize: number
+    offsetX: number
+    offsetY: number
+  } | null>(null)
+
+  // Calibration
+  const [calibration, setCalibration] = useState<TextCalibration>({
+    fontFamily: DEFAULT_WECHAT_FONT,
+    fontSize: 28,
+    fontWeight: 400,
+    textX: 10,
+    baselineY: 36,
+    targetEndX: 0,
+    inkGain: 1,
+  })
+
+  // Solver configuration
+  const [mode, setMode] = useState<SolverMode>(SIMULATOR_PRESETS[0].suggestedMode)
+  const [template, setTemplate] = useState(SIMULATOR_PRESETS[0].suggestedTemplate)
+  const [customCharset, setCustomCharset] = useState('')
+  const [beamWidth, setBeamWidth] = useState(48)
+  const [lmWeight, setLmWeight] = useState(0.35)
+  const [autoAlign, setAutoAlign] = useState(true)
+  const [pinnedChars, setPinnedChars] = useState<Record<number, string>>({})
+
+  // Execution state
+  const [isSolving, setIsSolving] = useState(false)
+  const [progress, setProgress] = useState<{ pct: number; message: string } | null>(null)
+  const [result, setResult] = useState<RecoveryResult | null>(null)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [calibrationHint, setCalibrationHint] = useState<string | null>(null)
+
+  const workerRef = useRef<Worker | null>(null)
+  const runIdRef = useRef(0)
+
+  // Initialize Web Worker
+  useEffect(() => {
+    try {
+      const worker = new Worker(new URL('./engine/solver.worker.ts', import.meta.url), {
+        type: 'module',
+      })
+      worker.onmessage = (ev: MessageEvent<WorkerResponse>) => {
+        const msg = ev.data
+        if (msg.runId !== runIdRef.current) return
+        if (msg.type === 'progress') {
+          setProgress({ pct: msg.pct, message: msg.message })
+        } else if (msg.type === 'result') {
+          setResult(msg.result)
+          setIsSolving(false)
+          setProgress(null)
+        } else if (msg.type === 'error') {
+          setErrorMsg(msg.error)
+          setIsSolving(false)
+          setProgress(null)
+        }
+      }
+      workerRef.current = worker
+      return () => {
+        worker.terminate()
+        workerRef.current = null
+      }
+    } catch {
+      workerRef.current = null
+    }
+  }, [])
+
+  // Compute GridInfo whenever imageData / roi / theme / manualGrid changes
+  const gridInfo: GridInfo | null = useMemo(() => {
+    if (!imageData || !roi) return null
+    const cropped = cropImageData(imageData, roi)
+    return analyzeMosaicRoi(cropped, bubbleTheme, manualGrid ?? undefined)
+  }, [imageData, roi, bubbleTheme, manualGrid])
+
+  // Load a simulator sample
+  const loadSample = useCallback(
+    async (opts: {
+      contextMessage: string
+      secretText: string
+      theme: Exclude<BubbleTheme, 'auto'>
+      blockSize: number
+      fontSize: number
+      jpegQuality: number
+      suggestedMode?: SolverMode
+      suggestedTemplate?: string
+      blind?: boolean
+    }) => {
+      setErrorMsg(null)
+      setResult(null)
+      setPinnedChars({})
+      setManualGrid(null)
+
+      const sample = await generateWeChatSample({
+        contextMessage: opts.contextMessage,
+        secretText: opts.secretText,
+        theme: opts.theme,
+        blockSize: opts.blockSize,
+        fontSize: opts.fontSize,
+        jpegQuality: opts.jpegQuality,
+      })
+
+      setActiveSample(sample)
+      setImageData(sample.imageData)
+      setRoi(sample.roi)
+      setBubbleTheme('auto')
+
+      if (opts.suggestedMode) setMode(opts.suggestedMode)
+      if (opts.suggestedTemplate !== undefined) setTemplate(opts.suggestedTemplate)
+
+      const useBlind = opts.blind ?? strictBlindTest
+      if (useBlind) {
+        const cropped = cropImageData(sample.imageData, sample.roi)
+        const g = analyzeMosaicRoi(cropped, 'auto')
+        const est = estimateTextLayout(g)
+        setCalibration((prev) => ({
+          ...prev,
+          fontSize: est.fontSize,
+          textX: est.textX,
+          baselineY: est.baselineY,
+          targetEndX: est.targetEndX,
+        }))
+        setAutoAlign(true)
+        setCalibrationHint('盲测模式：已仅凭马赛克像素自动估算字号与排版起点')
+      } else {
+        setCalibration((prev) => ({
+          ...prev,
+          fontSize: sample.groundTruth.fontSize,
+          textX: sample.groundTruth.textX,
+          baselineY: sample.groundTruth.baselineY,
+          targetEndX: Math.round(sample.groundTruth.textX + sample.groundTruth.renderedWidth),
+        }))
+        setCalibrationHint(null)
+      }
+    },
+    [strictBlindTest],
+  )
+
+  // Generate default Astra-like sample on initial mount
+  useEffect(() => {
+    const first = SIMULATOR_PRESETS[0]
+    void loadSample({
+      contextMessage: first.contextMessage,
+      secretText: first.secretText,
+      theme: first.theme,
+      blockSize: first.blockSize,
+      fontSize: first.fontSize,
+      jpegQuality: first.jpegQuality,
+      suggestedMode: first.suggestedMode,
+      suggestedTemplate: first.suggestedTemplate,
+      blind: false,
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Handle uploaded or pasted image file
+  const loadImageFile = useCallback((file: File) => {
+    const url = URL.createObjectURL(file)
+    const img = new Image()
+    img.onload = () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = img.naturalWidth
+      canvas.height = img.naturalHeight
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+      ctx.drawImage(img, 0, 0)
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height)
+      URL.revokeObjectURL(url)
+
+      setActiveSample(null)
+      setImageData(data)
+      setResult(null)
+      setPinnedChars({})
+      setManualGrid(null)
+      setErrorMsg(null)
+
+      // Default initial ROI to central band
+      const defaultRoi: Rect = {
+        x: Math.round(canvas.width * 0.15),
+        y: Math.round(canvas.height * 0.35),
+        w: Math.round(canvas.width * 0.7),
+        h: Math.min(80, Math.round(canvas.height * 0.25)),
+      }
+      setRoi(defaultRoi)
+      const cropped = cropImageData(data, defaultRoi)
+      const g = analyzeMosaicRoi(cropped, 'auto')
+      const est = estimateTextLayout(g)
+      setCalibration((prev) => ({
+        ...prev,
+        fontSize: est.fontSize,
+        textX: est.textX,
+        baselineY: est.baselineY,
+        targetEndX: est.targetEndX,
+      }))
+      setAutoAlign(true)
+      setCalibrationHint('已加载截图：请拖框精准框选打码气泡文字；建议顺手用“框选明文标定字号”校准字号。')
+    }
+    img.src = url
+  }, [])
+
+  // Global Cmd+V / Ctrl+V paste support
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items
+      if (!items) return
+      for (const item of items) {
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile()
+          if (file) {
+            loadImageFile(file)
+            break
+          }
+        }
+      }
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [loadImageFile])
+
+  // When user drags a new mosaic ROI manually
+  const handleRoiChange = (newRoi: Rect) => {
+    setRoi(newRoi)
+    setManualGrid(null)
+    setResult(null)
+    setPinnedChars({})
+    if (imageData) {
+      const cropped = cropImageData(imageData, newRoi)
+      const g = analyzeMosaicRoi(cropped, bubbleTheme)
+      const est = estimateTextLayout(g)
+      setCalibration((prev) => ({
+        ...prev,
+        fontSize: activeSample ? prev.fontSize : est.fontSize,
+        textX: est.textX,
+        baselineY: est.baselineY,
+        targetEndX: est.targetEndX,
+      }))
+    }
+  }
+
+  // When user drags a box over an unmasked clear text line for exact fontSize calibration
+  const handleClearRefSelect = (refRect: Rect) => {
+    if (!imageData) return
+    const cropped = cropImageData(imageData, refRect)
+    const { fontSize, inkHeight } = calibrateFromClearReference(cropped, bubbleTheme)
+    setCalibration((prev) => ({ ...prev, fontSize }))
+    setCalibrationHint(`明文标定完成：实测字高 ${inkHeight}px → 已自动校准字号为 ${fontSize}px`)
+  }
+
+  // Trigger solve (runs in Web Worker; falls back cleanly to main thread if needed)
+  const runSolve = useCallback(
+    (overridePins?: Record<number, string>) => {
+      if (!gridInfo) return
+      const activePins = overridePins ?? pinnedChars
+      setErrorMsg(null)
+      setIsSolving(true)
+      setProgress({ pct: 5, message: '启动本地求解器...' })
+
+      const runId = ++runIdRef.current
+      const config = {
+        mode,
+        template,
+        customCharset,
+        pinnedChars: activePins,
+        beamWidth,
+        lmWeight,
+        autoAlign,
+        topK: 15,
+      }
+
+      if (workerRef.current && typeof OffscreenCanvas !== 'undefined') {
+        const req: WorkerSolveRequest = {
+          type: 'solve',
+          runId,
+          grid: gridInfo,
+          calibration,
+          config,
+        }
+        workerRef.current.postMessage(req)
+      } else {
+        // Fallback main-thread execution
+        setTimeout(() => {
+          try {
+            const rast = new CanvasTextRasterizer()
+            const res = solveMosaic(rast, gridInfo, calibration, config)
+            if (runId === runIdRef.current) {
+              setResult(res)
+              setIsSolving(false)
+              setProgress(null)
+            }
+          } catch (err) {
+            if (runId === runIdRef.current) {
+              setErrorMsg(err instanceof Error ? err.message : String(err))
+              setIsSolving(false)
+              setProgress(null)
+            }
+          }
+        }, 20)
+      }
+    },
+    [gridInfo, pinnedChars, mode, template, customCharset, beamWidth, lmWeight, autoAlign, calibration],
+  )
+
+  const handlePinChar = (idx: number, char: string | null) => {
+    const next = { ...pinnedChars }
+    if (char === null) {
+      delete next[idx]
+    } else {
+      next[idx] = char
+    }
+    setPinnedChars(next)
+    // Immediate 50ms re-solve with locked anchor
+    runSolve(next)
+  }
+
+  const applyPreset = (preset: SimulatorPreset) => {
+    setSimText(preset.secretText)
+    setSimContext(preset.contextMessage)
+    setSimTheme(preset.theme)
+    setSimBlockSize(preset.blockSize)
+    setSimFontSize(preset.fontSize)
+    setSimJpegQ(preset.jpegQuality)
+    void loadSample({
+      contextMessage: preset.contextMessage,
+      secretText: preset.secretText,
+      theme: preset.theme,
+      blockSize: preset.blockSize,
+      fontSize: preset.fontSize,
+      jpegQuality: preset.jpegQuality,
+      suggestedMode: preset.suggestedMode,
+      suggestedTemplate: preset.suggestedTemplate,
+    })
+  }
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+      {/* Header */}
+      <header className="border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 ring-1 ring-emerald-500/40">
+              <Cpu className="h-5 w-5 text-emerald-400" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-base font-bold tracking-tight text-zinc-50">
+                  MaskScope
+                </h1>
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/30">
+                  MVP v1 · 纯前端零大模型
+                </span>
+              </div>
+              <p className="text-xs text-zinc-400">
+                微信像素马赛克逆向实验台：网格周期自标定 + Box Filter 线性叠加 + Beam Search
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-1.5 text-[11px] text-zinc-400">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span>100% 浏览器本地计算 · 图片绝不上传服务器 · 仅用于隐私打码风险自查</span>
+          </div>
+        </div>
+      </header>
+
+      {/* Main 2-column Forensic Workbench */}
+      <main className="mx-auto grid max-w-7xl grid-cols-1 gap-5 px-4 py-5 lg:grid-cols-12">
+        {/* Left 7 cols: Image Canvas + Simulator Bench */}
+        <section className="flex flex-col gap-4 lg:col-span-7">
+          <CanvasWorkspace
+            imageData={imageData}
+            roi={roi}
+            gridInfo={gridInfo}
+            selectMode={selectMode}
+            onSelectModeChange={setSelectMode}
+            onRoiChange={handleRoiChange}
+            onClearRefSelect={handleClearRefSelect}
+            onImageUpload={loadImageFile}
+          />
+
+          {/* Built-in WeChat Mosaic Simulator Bench */}
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3.5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FlaskConical className="h-4 w-4 text-emerald-400" />
+                <h2 className="text-xs font-semibold text-zinc-200">
+                  内置微信打码测试台（一键生成带真值的测试截图）
+                </h2>
+              </div>
+
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
+                <input
+                  type="checkbox"
+                  checked={strictBlindTest}
+                  onChange={(e) => setStrictBlindTest(e.target.checked)}
+                  className="rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
+                />
+                严格盲测（隐藏模拟排版坐标）
+              </label>
+            </div>
+
+            {/* Preset Pills */}
+            <div className="mb-3 flex flex-wrap gap-1.5">
+              {SIMULATOR_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyPreset(p)}
+                  title={p.description}
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:border-emerald-500/40 hover:bg-emerald-500/10 hover:text-emerald-200"
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Custom Simulator Form */}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+              <div className="sm:col-span-5">
+                <label className="mb-1 block text-[11px] text-zinc-400">打码原文</label>
+                <input
+                  type="text"
+                  value={simText}
+                  onChange={(e) => setSimText(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-emerald-500"
+                  placeholder="输入任意测试文字..."
+                />
+              </div>
+
+              <div className="sm:col-span-3">
+                <label className="mb-1 block text-[11px] text-zinc-400">气泡配色</label>
+                <select
+                  value={simTheme}
+                  onChange={(e) => setSimTheme(e.target.value as Exclude<BubbleTheme, 'auto'>)}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-500"
+                >
+                  <option value="wechat-green">微信绿底</option>
+                  <option value="wechat-white">微信白底</option>
+                  <option value="wechat-dark-gray">深色灰底</option>
+                  <option value="wechat-dark-green">深色绿底</option>
+                </select>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-[11px] text-zinc-400">
+                  马赛克 {simBlockSize}px
+                </label>
+                <input
+                  type="range"
+                  min={4}
+                  max={14}
+                  step={1}
+                  value={simBlockSize}
+                  onChange={(e) => setSimBlockSize(Number(e.target.value))}
+                  className="mt-1.5 w-full accent-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-end sm:col-span-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void loadSample({
+                      contextMessage: simContext,
+                      secretText: simText,
+                      theme: simTheme,
+                      blockSize: simBlockSize,
+                      fontSize: simFontSize,
+                      jpegQuality: simJpegQ,
+                    })
+                  }
+                  className="inline-flex w-full items-center justify-center gap-1 rounded-lg bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-100 ring-1 ring-zinc-700 transition hover:bg-zinc-700"
+                >
+                  <Wand2 className="h-3.5 w-3.5 text-emerald-400" />
+                  生成样本
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-4 text-[11px] text-zinc-500">
+              <span>
+                字号：
+                <input
+                  type="number"
+                  min={16}
+                  max={44}
+                  value={simFontSize}
+                  onChange={(e) => setSimFontSize(Number(e.target.value))}
+                  className="ml-1 w-12 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-300"
+                />{' '}
+                px
+              </span>
+              <span>
+                JPEG 压缩质量：
+                <select
+                  value={simJpegQ}
+                  onChange={(e) => setSimJpegQ(Number(e.target.value))}
+                  className="ml-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-300"
+                >
+                  <option value={1}>1.0 (无损 PNG)</option>
+                  <option value={0.95}>0.95 (高清截图)</option>
+                  <option value={0.85}>0.85 (微信常规转发)</option>
+                  <option value={0.7}>0.70 (重度压缩)</option>
+                </select>
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* Right 5 cols: Controls + Live Results */}
+        <section className="flex flex-col gap-4 lg:col-span-5">
+          {/* Solver Controls Card */}
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5">
+            {/* Mode Tabs */}
+            <div className="mb-3 grid grid-cols-4 gap-1 rounded-lg bg-zinc-950 p-1">
+              {(
+                [
+                  { id: 'template', label: '模板填空' },
+                  { id: 'digits', label: '纯数字' },
+                  { id: 'alphanumeric', label: '字母数字' },
+                  { id: 'chinese', label: '中文短句' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setMode(tab.id)}
+                  className={`rounded-md py-1.5 text-xs font-medium transition ${
+                    mode === tab.id
+                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {mode === 'template' && (
+              <div className="mb-3">
+                <label className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                  <span>还原模板</span>
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    #=数字 ?=字母数字 a=小写 A=大写
+                  </span>
+                </label>
+                <input
+                  type="text"
+                  value={template}
+                  onChange={(e) => setTemplate(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-sm text-zinc-100 outline-none focus:border-emerald-500"
+                  placeholder="例：合同金额是####万 或 138########"
+                />
+              </div>
+            )}
+
+            {mode === 'chinese' && (
+              <div className="mb-3 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 text-[11px] text-zinc-400">
+                <div className="flex items-center justify-between">
+                  <span>内置二元词频模型权重（防碰撞）</span>
+                  <span className="font-mono text-emerald-300">{lmWeight.toFixed(2)}</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={lmWeight}
+                  onChange={(e) => setLmWeight(Number(e.target.value))}
+                  className="mt-1 w-full accent-emerald-500"
+                />
+              </div>
+            )}
+
+            {/* Calibration Fine-Tuning */}
+            <details className="mb-3 rounded-lg border border-zinc-800 bg-zinc-950/60" open>
+              <summary className="flex cursor-pointer items-center justify-between px-2.5 py-2 text-xs font-medium text-zinc-300">
+                <span className="inline-flex items-center gap-1.5">
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
+                  网格与字体标定参数
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  {calibration.fontSize}px · Beam {beamWidth}
+                </span>
+              </summary>
+
+              <div className="grid grid-cols-3 gap-2 border-t border-zinc-800/80 p-2.5 text-[11px]">
+                <div>
+                  <label className="text-zinc-500">气泡底色</label>
+                  <select
+                    value={bubbleTheme}
+                    onChange={(e) => setBubbleTheme(e.target.value as BubbleTheme)}
+                    className="mt-0.5 w-full rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 text-zinc-200"
+                  >
+                    <option value="auto">自动识别</option>
+                    <option value="wechat-green">微信绿</option>
+                    <option value="wechat-white">微信白</option>
+                    <option value="wechat-dark-gray">深色灰</option>
+                    <option value="wechat-dark-green">深色绿</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-zinc-500">字号 (px)</label>
+                  <input
+                    type="number"
+                    min={12}
+                    max={64}
+                    value={calibration.fontSize}
+                    onChange={(e) =>
+                      setCalibration((p) => ({ ...p, fontSize: Number(e.target.value) || 24 }))
+                    }
+                    className="mt-0.5 w-full rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 font-mono text-zinc-200"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-zinc-500">Beam 宽度</label>
+                  <input
+                    type="number"
+                    min={8}
+                    max={200}
+                    step={8}
+                    value={beamWidth}
+                    onChange={(e) => setBeamWidth(Math.max(8, Number(e.target.value) || 48))}
+                    className="mt-0.5 w-full rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 font-mono text-zinc-200"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-zinc-500">块大小 B</label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={24}
+                    value={manualGrid?.blockSize ?? gridInfo?.blockSize ?? 8}
+                    onChange={(e) => {
+                      const B = Math.max(2, Number(e.target.value) || 8)
+                      setManualGrid({
+                        blockSize: B,
+                        offsetX: (manualGrid?.offsetX ?? gridInfo?.offsetX ?? 0) % B,
+                        offsetY: (manualGrid?.offsetY ?? gridInfo?.offsetY ?? 0) % B,
+                      })
+                    }}
+                    className="mt-0.5 w-full rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 font-mono text-zinc-200"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-zinc-500">起点 X / 基线 Y</label>
+                  <div className="mt-0.5 flex gap-1">
+                    <input
+                      type="number"
+                      value={calibration.textX}
+                      onChange={(e) =>
+                        setCalibration((p) => ({ ...p, textX: Number(e.target.value) || 0 }))
+                      }
+                      className="w-1/2 rounded border border-zinc-800 bg-zinc-900 px-1 py-1 font-mono text-zinc-200"
+                    />
+                    <input
+                      type="number"
+                      value={calibration.baselineY}
+                      onChange={(e) =>
+                        setCalibration((p) => ({ ...p, baselineY: Number(e.target.value) || 0 }))
+                      }
+                      className="w-1/2 rounded border border-zinc-800 bg-zinc-900 px-1 py-1 font-mono text-zinc-200"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col justify-end">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={autoAlign}
+                      onChange={(e) => setAutoAlign(e.target.checked)}
+                      className="accent-emerald-500"
+                    />
+                    自动相位对齐
+                  </label>
+                  {manualGrid && (
+                    <button
+                      type="button"
+                      onClick={() => setManualGrid(null)}
+                      className="mt-1 inline-flex items-center gap-0.5 text-[10px] text-emerald-400 hover:underline"
+                    >
+                      <RotateCcw className="h-2.5 w-2.5" /> 恢复自动网格
+                    </button>
+                  )}
+                </div>
+
+                <div className="col-span-3">
+                  <label className="text-zinc-500">自定义候选字符集（留空使用模式默认）</label>
+                  <input
+                    type="text"
+                    value={customCharset}
+                    onChange={(e) => setCustomCharset(e.target.value)}
+                    placeholder="如仅猜特定词库，可直接填入候选字..."
+                    className="mt-0.5 w-full rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-zinc-200 outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+            </details>
+
+            {calibrationHint && (
+              <div className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-200">
+                {calibrationHint}
+              </div>
+            )}
+
+            {errorMsg && (
+              <div className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200">
+                {errorMsg}
+              </div>
+            )}
+
+            {/* Primary Solve Button */}
+            <button
+              type="button"
+              disabled={isSolving || !gridInfo}
+              onClick={() => runSolve()}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Play className="h-4 w-4 fill-current" />
+              {isSolving ? progress?.message ?? '求解中...' : '开始本地还原（零大模型）'}
+            </button>
+
+            {isSolving && progress && (
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                <div
+                  className="h-full rounded-full bg-emerald-400 transition-all duration-150"
+                  style={{ width: `${progress.pct}%` }}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Results & Forensic Residual View */}
+          <ResultPanel
+            gridInfo={gridInfo}
+            result={result}
+            pinnedChars={pinnedChars}
+            groundTruthText={activeSample?.groundTruth.text ?? null}
+            onPinChar={handlePinChar}
+            onClearPins={() => {
+              setPinnedChars({})
+              runSolve({})
+            }}
+          />
+        </section>
+      </main>
+    </div>
+  )
+}
+
+export default App
