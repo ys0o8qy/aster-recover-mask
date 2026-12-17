@@ -553,35 +553,44 @@ function detectWeChatGreenBubbles(imageData: ImageData): Rect[] {
 }
 
 /**
- * Measure crisp high-frequency stroke ratio inside a box to distinguish real mosaicked bubbles
+ * Measure crisp thin-stroke ratio inside a box to distinguish real mosaicked bubbles
  * from unmasked clear-text bubbles (e.g. in side-by-side comparison screenshots).
+ *
+ * Key distinction:
+ * - Clear text strokes (1-3px wide) reverse gradient sign within 1-2px (bg -> fg -> bg).
+ * - Bilinearly scaled mosaic block edges span 2px monotonically (same sign: bg -> mid -> fg).
  */
 function measureCrispTextRatio(imageData: ImageData, box: Rect): number {
   const { data, width } = imageData
   const x0 = Math.max(1, Math.round(box.x) + 4)
-  const x1 = Math.min(width - 2, Math.round(box.x + box.w) - 4)
+  const x1 = Math.min(width - 3, Math.round(box.x + box.w) - 4)
   const y0 = Math.max(1, Math.round(box.y) + 4)
   const y1 = Math.min(imageData.height - 2, Math.round(box.y + box.h) - 4)
   if (x1 <= x0 + 4 || y1 <= y0 + 4) return 0
 
+  const luma = (x: number, y: number) => {
+    const i = (y * width + x) * 4
+    return 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+  }
+
   let edgePixels = 0
-  let doubleEdges = 0
+  let thinStrokeReversals = 0
   for (let y = y0; y < y1; y += 2) {
     for (let x = x0; x < x1; x++) {
-      const dL = rgbL1(data, (y * width + x) * 4, (y * width + x - 1) * 4)
-      if (dL > 60) {
+      const g0 = luma(x, y) - luma(x - 1, y)
+      if (Math.abs(g0) > 22) {
         edgePixels++
-        const dR = rgbL1(data, (y * width + x + 1) * 4, (y * width + x) * 4)
-        const dR2 = rgbL1(data, (y * width + x + 2) * 4, (y * width + x + 1) * 4)
-        // Clear text has rapid back-to-back transitions within 1-2px; mosaic blocks are flat for B >= 4px
-        if (dR > 50 || dR2 > 50) {
-          doubleEdges++
+        const g1 = luma(x + 1, y) - luma(x, y)
+        const g2 = luma(x + 2, y) - luma(x + 1, y)
+        // Sign reversal within 1-2px indicates a thin crisp glyph stroke rather than a mosaic step
+        if (g0 * g1 < -250 || g0 * g2 < -250) {
+          thinStrokeReversals++
         }
       }
     }
   }
 
-  return edgePixels > 12 ? doubleEdges / edgePixels : 0
+  return edgePixels > 12 ? thinStrokeReversals / edgePixels : 0
 }
 
 function boxIoU(a: Rect, b: Rect): number {
@@ -593,6 +602,16 @@ function boxIoU(a: Rect, b: Rect): number {
   if (inter <= 0) return 0
   const union = a.w * a.h + b.w * b.h - inter
   return inter / Math.max(1, union)
+}
+
+function isMostlyContained(inner: Rect, outer: Rect): boolean {
+  const x0 = Math.max(inner.x, outer.x)
+  const y0 = Math.max(inner.y, outer.y)
+  const x1 = Math.min(inner.x + inner.w, outer.x + outer.w)
+  const y1 = Math.min(inner.y + inner.h, outer.y + outer.h)
+  const inter = Math.max(0, x1 - x0) * Math.max(0, y1 - y0)
+  const innerArea = Math.max(1, inner.w * inner.h)
+  return inter / innerArea > 0.72
 }
 
 /**
@@ -807,10 +826,10 @@ export function autoDetectMosaics(
   for (const bBox of greenBubbles) {
     const crispRatio = measureCrispTextRatio(imageData, bBox)
     // Skip clearly unmasked sharp-text green bubbles (like side-by-side comparison originals!)
-    if (crispRatio > 0.42) continue
+    if (crispRatio > 0.32) continue
     const cropped = cropImageData(imageData, bBox)
     const g = analyzeMosaicRoi(cropped, theme, undefined, samplingModePref)
-    if (g.confidence >= 0.34 && g.blockSize >= 4 && !g.unrecoverableWarning) {
+    if (g.confidence >= 0.24 && g.blockSize >= 4 && !g.unrecoverableWarning) {
       bubbleCandidates.push({ box: bBox, grid: g })
     }
   }
@@ -829,7 +848,9 @@ export function autoDetectMosaics(
     const rawBoxes = extractCandidateBoxes(runW, runH, width, height, dominantB)
     for (const raw of rawBoxes) {
       const expanded = expandBoxInsideBubble(imageData, raw, dominantB)
-      const overlapsBubble = candidateBoxes.some((cb) => boxIoU(cb, expanded) > 0.25)
+      const overlapsBubble = candidateBoxes.some(
+        (cb) => boxIoU(cb, expanded) > 0.25 || isMostlyContained(expanded, cb),
+      )
       if (!overlapsBubble) {
         candidateBoxes.push(expanded)
       }
@@ -849,11 +870,11 @@ export function autoDetectMosaics(
   const verifiedRois: Array<{ roi: Rect; gridInfo: GridInfo }> = []
   for (const box of candidateBoxes) {
     const crispRatio = measureCrispTextRatio(imageData, box)
-    if (crispRatio > 0.48 && candidateBoxes.length > 1) continue
+    if (crispRatio > 0.34 && candidateBoxes.length > 1) continue
 
     const cropped = cropImageData(imageData, box)
     const initialGrid = analyzeMosaicRoi(cropped, theme, undefined, samplingModePref)
-    if (initialGrid.confidence < 0.34 && candidateBoxes.length > 1) {
+    if (initialGrid.confidence < 0.24 && candidateBoxes.length > 1) {
       continue
     }
 
@@ -861,7 +882,7 @@ export function autoDetectMosaics(
     for (const lb of lineBoxes) {
       const lCrop = cropImageData(imageData, lb)
       const lGrid = analyzeMosaicRoi(lCrop, theme, undefined, samplingModePref)
-      if (lGrid.confidence < 0.3 && candidateBoxes.length > 1) continue
+      if (lGrid.confidence < 0.22 && candidateBoxes.length > 1) continue
       verifiedRois.push({ roi: lb, gridInfo: lGrid })
     }
   }
