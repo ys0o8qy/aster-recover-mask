@@ -1,13 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import {
-  Crosshair,
-  Eye,
-  EyeOff,
-  Grid3X3,
-  ScanSearch,
-  Sparkles,
-  Upload,
-} from 'lucide-react'
+import { Crosshair, Grid3X3, ScanSearch } from 'lucide-react'
 import type { AutoDetectionReport, DetectedMosaicRegion } from '../engine/autoDetector'
 import type { GridInfo, Rect } from '../engine/types'
 
@@ -20,9 +12,7 @@ interface CanvasWorkspaceProps {
   manualDragEnabled: boolean
   onToggleManualDrag: () => void
   onSelectDetectedRegion: (region: DetectedMosaicRegion) => void
-  onRedetect: () => void
   onRoiChange: (roi: Rect) => void
-  onImageUpload: (file: File) => void
 }
 
 export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
@@ -34,18 +24,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   manualDragEnabled,
   onToggleManualDrag,
   onSelectDetectedRegion,
-  onRedetect,
   onRoiChange,
-  onImageUpload,
 }) => {
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const zoomCanvasRef = useRef<HTMLCanvasElement | null>(null)
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null)
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null)
-  const [showGridOverlay, setShowGridOverlay] = useState(true)
-  const [showInkMode, setShowInkMode] = useState(false)
+  const [inspectorOpen, setInspectorOpen] = useState(false)
 
   const getCanvasPoint = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = mainCanvasRef.current
@@ -59,7 +45,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
   }
 
-  // Draw full image + all auto-detected mosaic regions (clickable!) or manual drag box
+  // Draw full image + clickable auto-detected mosaic boxes
   useEffect(() => {
     const canvas = mainCanvasRef.current
     if (!canvas || !imageData) return
@@ -82,7 +68,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           }
         : null
 
-    // Render all auto-detected regions
     if (!dragRect && regions.length > 0) {
       for (const reg of regions) {
         const isActive = reg.id === selectedRegionId
@@ -98,10 +83,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           ctx.fillRect(r.x, r.y, r.w, r.h)
         }
 
-        // Numbered badge
         ctx.setLineDash([])
-        const label = `#${reg.index} 自动检出 · B=${reg.gridInfo.blockSize}px`
-        ctx.font = '12px ui-monospace, SFMono-Regular, monospace'
+        const label = regions.length > 1 ? `#${reg.index}` : '已自动定位'
+        ctx.font = '600 12px -apple-system, BlinkMacSystemFont, sans-serif'
         const tw = ctx.measureText(label).width + 12
         const tagY = r.y > 22 ? r.y - 20 : r.y + 4
         ctx.fillStyle = isActive ? '#059669' : '#0284c7'
@@ -111,7 +95,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         ctx.restore()
       }
     } else {
-      // Fallback: show manual drag box or custom ROI
       const activeRect = dragRect ?? roi
       if (activeRect && activeRect.w > 2 && activeRect.h > 2) {
         ctx.save()
@@ -124,26 +107,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           Math.max(1, activeRect.w - 2),
           Math.max(1, activeRect.h - 2),
         )
-        ctx.setLineDash([])
-        const label = `手动区域 ${Math.round(activeRect.w)}×${Math.round(activeRect.h)}`
-        ctx.font = '12px ui-monospace, SFMono-Regular, monospace'
-        const tw = ctx.measureText(label).width + 12
-        const tagY = activeRect.y > 22 ? activeRect.y - 20 : activeRect.y + 4
-        ctx.fillStyle = '#059669'
-        ctx.fillRect(activeRect.x, tagY, tw, 18)
-        ctx.fillStyle = '#ffffff'
-        ctx.fillText(label, activeRect.x + 6, tagY + 13)
         ctx.restore()
       }
     }
   }, [imageData, detectionReport, selectedRegionId, roi, dragStart, dragCurrent])
 
-  // Draw zoomed ROI inspector with detected mosaic grid lines or 1D ink density blocks
+  // Draw zoomed grid inspector only when user opens it
   useEffect(() => {
+    if (!inspectorOpen) return
     const canvas = zoomCanvasRef.current
     if (!canvas || !imageData || !roi || !gridInfo) return
 
-    const scale = Math.max(2, Math.min(5, Math.floor(620 / Math.max(1, roi.w))))
+    const scale = Math.max(2, Math.min(4, Math.floor(540 / Math.max(1, roi.w))))
     const w = Math.max(1, Math.round(roi.w))
     const h = Math.max(1, Math.round(roi.h))
     canvas.width = w * scale
@@ -152,67 +127,44 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (!ctx) return
 
     ctx.imageSmoothingEnabled = false
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
-
-    if (showInkMode) {
-      ctx.fillStyle = '#09090b'
-      ctx.fillRect(0, 0, canvas.width, canvas.height)
-      const { blockSize: B, offsetX: ox, offsetY: oy, rows, cols, inkGrid } = gridInfo
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const val = inkGrid[r * cols + c]
-          const lum = Math.round(val * 255)
-          ctx.fillStyle = `rgb(${Math.round(lum * 0.2)}, ${lum}, ${Math.round(lum * 0.65)})`
-          ctx.fillRect(
-            (ox + c * B) * scale,
-            (oy + r * B) * scale,
-            B * scale,
-            B * scale,
-          )
-        }
+    const tmp = document.createElement('canvas')
+    tmp.width = w
+    tmp.height = h
+    const tctx = tmp.getContext('2d')!
+    const sx = Math.max(0, Math.round(roi.x))
+    const sy = Math.max(0, Math.round(roi.y))
+    const out = tctx.createImageData(w, h)
+    for (let y = 0; y < h; y++) {
+      const srcRow = Math.min(imageData.height - 1, sy + y)
+      for (let x = 0; x < w; x++) {
+        const srcCol = Math.min(imageData.width - 1, sx + x)
+        const si = (srcRow * imageData.width + srcCol) * 4
+        const di = (y * w + x) * 4
+        out.data[di] = imageData.data[si]
+        out.data[di + 1] = imageData.data[si + 1]
+        out.data[di + 2] = imageData.data[si + 2]
+        out.data[di + 3] = 255
       }
-    } else {
-      const tmp = document.createElement('canvas')
-      tmp.width = w
-      tmp.height = h
-      const tctx = tmp.getContext('2d')!
-      const sx = Math.max(0, Math.round(roi.x))
-      const sy = Math.max(0, Math.round(roi.y))
-      const out = tctx.createImageData(w, h)
-      for (let y = 0; y < h; y++) {
-        const srcRow = Math.min(imageData.height - 1, sy + y)
-        for (let x = 0; x < w; x++) {
-          const srcCol = Math.min(imageData.width - 1, sx + x)
-          const si = (srcRow * imageData.width + srcCol) * 4
-          const di = (y * w + x) * 4
-          out.data[di] = imageData.data[si]
-          out.data[di + 1] = imageData.data[si + 1]
-          out.data[di + 2] = imageData.data[si + 2]
-          out.data[di + 3] = 255
-        }
-      }
-      tctx.putImageData(out, 0, 0)
-      ctx.drawImage(tmp, 0, 0, canvas.width, canvas.height)
     }
+    tctx.putImageData(out, 0, 0)
+    ctx.drawImage(tmp, 0, 0, canvas.width, canvas.height)
 
-    if (showGridOverlay) {
-      const { blockSize: B, offsetX: ox, offsetY: oy, rows, cols } = gridInfo
-      ctx.strokeStyle = showInkMode ? 'rgba(255,255,255,0.2)' : 'rgba(16, 185, 129, 0.55)'
-      ctx.lineWidth = 1
-      ctx.beginPath()
-      for (let c = 0; c <= cols; c++) {
-        const gx = (ox + c * B) * scale + 0.5
-        ctx.moveTo(gx, oy * scale)
-        ctx.lineTo(gx, (oy + rows * B) * scale)
-      }
-      for (let r = 0; r <= rows; r++) {
-        const gy = (oy + r * B) * scale + 0.5
-        ctx.moveTo(ox * scale, gy)
-        ctx.lineTo((ox + cols * B) * scale, gy)
-      }
-      ctx.stroke()
+    const { blockSize: B, offsetX: ox, offsetY: oy, rows, cols } = gridInfo
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.55)'
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    for (let c = 0; c <= cols; c++) {
+      const gx = (ox + c * B) * scale + 0.5
+      ctx.moveTo(gx, oy * scale)
+      ctx.lineTo(gx, (oy + rows * B) * scale)
     }
-  }, [imageData, roi, gridInfo, showGridOverlay, showInkMode])
+    for (let r = 0; r <= rows; r++) {
+      const gy = (oy + r * B) * scale + 0.5
+      ctx.moveTo(ox * scale, gy)
+      ctx.lineTo((ox + cols * B) * scale, gy)
+    }
+    ctx.stroke()
+  }, [inspectorOpen, imageData, roi, gridInfo])
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (manualDragEnabled) return
@@ -260,107 +212,56 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Zero-Selection Auto-Detection Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
-            <ScanSearch className="h-4 w-4" />
-            {detectionReport
-              ? regions.length > 0
-                ? `已自动定位 ${regions.length} 处马赛克`
-                : '未自动检出标准像素马赛克'
-              : '等待截图输入'}
-          </span>
-
-          {detectionReport && (
-            <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">
-              {detectionReport.elapsedMs}ms
-              {detectionReport.detectedClearFontSize
-                ? ` · 明文自标定 ${detectionReport.detectedClearFontSize}px`
-                : ''}
+      {/* Main Screenshot Card */}
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-3.5">
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs">
+            <ScanSearch className="h-4 w-4 text-emerald-400" />
+            <span className="font-medium text-zinc-200">
+              {regions.length > 0
+                ? regions.length > 1
+                  ? `已自动发现 ${regions.length} 处打码，点击绿/蓝框切换`
+                  : '已自动定位马赛克区域'
+                : '未自动检出标准像素马赛克'}
             </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={onRedetect}
-            disabled={!imageData}
-            className="inline-flex items-center gap-1 rounded-lg bg-zinc-800 px-2 py-1.5 text-xs text-zinc-300 transition hover:bg-zinc-700 disabled:opacity-40"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
-            重新检测
-          </button>
+          </div>
 
           <button
             type="button"
             onClick={onToggleManualDrag}
-            title="正常情况无需框选；仅在特殊截图漏检时开启手动补选"
-            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition ${
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition ${
               manualDragEnabled
                 ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40'
-                : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'
+                : 'text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300'
             }`}
           >
-            <Crosshair className="h-3.5 w-3.5" />
-            {manualDragEnabled ? '退出手动补选' : '手动补选'}
-          </button>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0]
-              if (f) onImageUpload(f)
-              e.target.value = ''
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            上传 / ⌘V 粘贴截图
+            <Crosshair className="h-3 w-3" />
+            {manualDragEnabled ? '完成手动框选' : '定位不准？手动补选'}
           </button>
         </div>
-      </div>
 
-      {/* Detected Region Selector Pills (when multiple regions found) */}
-      {regions.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-zinc-500">自动检出目标：</span>
-          {regions.map((reg) => {
-            const active = reg.id === selectedRegionId
-            return (
+        {/* Multi-region quick switcher */}
+        {regions.length > 1 && (
+          <div className="mb-2.5 flex flex-wrap gap-1.5">
+            {regions.map((reg) => (
               <button
                 key={reg.id}
                 type="button"
                 onClick={() => onSelectDetectedRegion(reg)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-xs transition ${
-                  active
+                className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                  reg.id === selectedRegionId
                     ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-500/50'
-                    : 'border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                    : 'bg-zinc-950 text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                <span className="font-semibold">#{reg.index}</span>
-                <span>
-                  {reg.roi.w}×{reg.roi.h}
-                </span>
-                <span className="text-[10px] opacity-75">B={reg.gridInfo.blockSize}px</span>
+                打码 #{reg.index}
               </button>
-            )
-          })}
-        </div>
-      )}
+            ))}
+          </div>
+        )}
 
-      {/* Main Canvas Stage */}
-      <div className="checker-bg relative overflow-hidden rounded-xl border border-zinc-800 p-3">
-        {imageData ? (
-          <div className="flex flex-col items-center">
+        <div className="checker-bg flex justify-center overflow-hidden rounded-xl border border-zinc-800/80 p-3">
+          {imageData && (
             <canvas
               ref={mainCanvasRef}
               onClick={handleCanvasClick}
@@ -368,80 +269,43 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               onMouseMove={handleMouseMove}
               onMouseUp={finishDrag}
               onMouseLeave={finishDrag}
-              className={`max-h-[420px] max-w-full rounded-lg border border-zinc-800 shadow-lg ${
+              className={`max-h-[440px] max-w-full rounded-lg shadow-lg ${
                 manualDragEnabled ? 'cursor-crosshair' : 'cursor-pointer'
               }`}
             />
-            <p className="mt-2 text-[11px] text-zinc-500">
-              {manualDragEnabled
-                ? '手动补选模式已开启：可拖拽覆盖自动检测区域；再次点击“退出手动补选”恢复自动点选。'
-                : regions.length > 1
-                  ? '无需框选：已自动定位多处马赛克，直接点击图中绿/蓝框即可切换目标并还原。'
-                  : '无需框选：上传或 ⌘V 粘贴任意微信截图，自动完成打码定位、网格测算与明文字号标定。'}
-            </p>
-          </div>
-        ) : (
-          <div className="flex h-56 flex-col items-center justify-center gap-2 text-zinc-500">
-            <Upload className="h-8 w-8 opacity-40" />
-            <p className="text-sm">上传微信打码截图，或直接按 ⌘V / Ctrl+V 粘贴，全自动定位马赛克</p>
+          )}
+        </div>
+
+        {gridInfo?.unrecoverableWarning && (
+          <div className="mt-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            {gridInfo.unrecoverableWarning}
           </div>
         )}
       </div>
 
-      {/* Zoomed Grid Inspector */}
+      {/* Collapsible Technical Grid Inspector (hidden by default to reduce clutter) */}
       {roi && gridInfo && (
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Grid3X3 className="h-4 w-4 text-emerald-400" />
-              <span className="text-xs font-semibold text-zinc-200">
-                自动标定透视
-              </span>
-              <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-emerald-300">
-                B={Number.isInteger(gridInfo.blockSize) ? gridInfo.blockSize : gridInfo.blockSize.toFixed(2)}px · ({gridInfo.offsetX}, {gridInfo.offsetY}) ·{' '}
-                {gridInfo.cols}×{gridInfo.rows} 块
-              </span>
-              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
-                {gridInfo.samplingMode === 'point' ? '点采样(微信原生)' : '块均值(Box)'}
-              </span>
-              <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">
-                周期置信度 {Math.round(gridInfo.confidence * 100)}%
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setShowInkMode((v) => !v)}
-                className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                  showInkMode
-                    ? 'bg-emerald-500/20 text-emerald-300'
-                    : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                {showInkMode ? '1D 墨水密度' : '原始像素'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowGridOverlay((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-md bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-700"
-              >
-                {showGridOverlay ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
-                网格线
-              </button>
+        <details
+          open={inspectorOpen}
+          onToggle={(e) => setInspectorOpen(e.currentTarget.open)}
+          className="rounded-xl border border-zinc-800/80 bg-zinc-900/40"
+        >
+          <summary className="flex cursor-pointer items-center justify-between px-3.5 py-2.5 text-xs text-zinc-400 hover:text-zinc-200">
+            <span className="inline-flex items-center gap-1.5">
+              <Grid3X3 className="h-3.5 w-3.5 text-emerald-400" />
+              查看马赛克网格标定细节
+            </span>
+            <span className="font-mono text-[11px] text-zinc-500">
+              B={Number.isInteger(gridInfo.blockSize) ? gridInfo.blockSize : gridInfo.blockSize.toFixed(1)}px ·{' '}
+              {gridInfo.samplingMode === 'point' ? '微信点采样' : '块均值'}
+            </span>
+          </summary>
+          <div className="border-t border-zinc-800/80 p-3">
+            <div className="flex justify-center overflow-x-auto rounded-lg bg-zinc-950 p-2.5">
+              <canvas ref={zoomCanvasRef} className="pixelated max-w-full rounded" />
             </div>
           </div>
-
-          <div className="flex justify-center overflow-x-auto rounded-lg bg-zinc-950 p-2.5">
-            <canvas ref={zoomCanvasRef} className="pixelated max-w-full rounded" />
-          </div>
-
-          {gridInfo.unrecoverableWarning && (
-            <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-              {gridInfo.unrecoverableWarning}
-            </div>
-          )}
-        </div>
+        </details>
       )}
     </div>
   )
